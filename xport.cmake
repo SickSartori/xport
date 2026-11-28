@@ -74,7 +74,7 @@ function(xport_add_tests name name_upper env_prefix)
     xport_test(test_textures ${XPORT_DIR}/src/pc/nv2a_texture.cpp ${XPORT_DIR}/src/pc/texture_upscale.cpp)
     xport_test(test_update_check)
     xport_test(test_data_folder ${XPORT_DIR}/src/pc/paths.cpp)
-    xport_test(test_crash_report ${XPORT_DIR}/src/pc/crash_report.cpp)
+    xport_test(test_crash_report ${XPORT_DIR}/src/pc/crash_report.cpp ${XPORT_DIR}/src/pc/log.cpp)
     xport_test(test_camera_motion)
     target_link_libraries(test_camera_motion PRIVATE d3dcompiler)
     # The 64-bit helper is built apart (tools/upscale64); without it the test is skipped.

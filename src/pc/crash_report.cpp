@@ -1,5 +1,6 @@
 #include "pc/port.h"
 #include "pc/crash_report.h"
+#include "pc/log.h"
 
 #include <windows.h>
 
@@ -128,6 +129,7 @@ std::string crash_summary_of(const std::string& log) {
         if (end == std::string::npos) end = log.size();
         std::string text = log.substr(line, end - line);
         if (!text.empty() && text.back() == '\r') text.pop_back();
+        if (line != start) text = without_stamp(text.c_str());
         if (line != start && text.rfind("  ", 0) != 0) break;  // the exception's block ends at the next unindented line
         const bool first = line == start;
         if (first || text.rfind("  read of", 0) == 0 || text.rfind("  write of", 0) == 0 ||

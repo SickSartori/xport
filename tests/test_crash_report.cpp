@@ -85,5 +85,9 @@ int main() {
           "unhandled exception C0000005 at 0042D3B6 (in the game's code)\n  write of address 0AF6F000\n"
           "  return addresses on the stack: 00489C88 004390C8\n");
     CHECK(crash_summary_of("no crash\n").empty());
+    // Lines stamped with the time since the start, as the log writes them from 0.2.15.
+    CHECK(crash_summary_of("[0:05] audio: fine\n[12:34] unhandled exception C0000005 at 0042D3B6 (in the game's code)\n"
+                           "[12:34]   write of address 0AF6F000\n[12:34]   eax=1\n[12:34] next\n") ==
+          "unhandled exception C0000005 at 0042D3B6 (in the game's code)\n  write of address 0AF6F000\n");
     return test_result();
 }

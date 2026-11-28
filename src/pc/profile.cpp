@@ -147,8 +147,16 @@ void report_late_frame(uint32_t vblanks) {
              own[kind(ProfileTime::texture_upload)], std::max(0.0, total - accounted), game[kind(ProfileTime::file_reads)]);
 }
 
+// For the summary every 5 minutes (GPU thread only): the 10 s spans with frames in them, and the frames of 100 ms or
+// more, which the player sees as hitches.
+struct Summary {
+    uint32_t spans = 0, slow_spans = 0, long_frames = 0;
+    double fps = 0, lowest_fps = 1e9, busy = 0;
+} g_summary;
+
 void profile_frame_shown(uint32_t vblanks) {
     ++g_frames;
+    if (vblanks * 1000 >= 100 * static_cast<uint32_t>(nv2a_vblank_hz())) ++g_summary.long_frames;
     ++g_blanks[std::clamp<uint32_t>(vblanks, 1, 5) - 1];
     if (g_detailed) report_late_frame(vblanks);
 }
@@ -253,6 +261,20 @@ void profile_log_if_due() {
     if (const uint32_t spins = g_dispatch_spins.exchange(0)) {
         log_line("profile:   %u locks busy at DISPATCH_LEVEL, spun up to %.2f ms, %u then waited", spins,
                  g_longest_dispatch_spin.exchange(0) / ticks_per_millisecond(), g_dispatch_spin_waits.exchange(0));
+    }
+    // Every 5 minutes, the session so far in one line: what a report needs first. Spans of 10 s without a frame
+    // (menus of the port, a pause, a freeze) are left out; a span under 50 fps counts as slow.
+    if (g_frames) {
+        const double fps = g_frames / seconds;
+        g_summary.spans++, g_summary.fps += fps, g_summary.busy += game_core / 10.0;
+        g_summary.lowest_fps = std::min(g_summary.lowest_fps, fps);
+        if (fps < 50) ++g_summary.slow_spans;
+        if (g_summary.spans % 30 == 0) {
+            log_line("summary: %u min with frames, %.1f fps on average, lowest 10 s %.1f fps, %u of %u spans of 10 s "
+                     "under 50 fps, %u frames of 100 ms or more, game core %.0f%% busy on average",
+                     g_summary.spans / 6, g_summary.fps / g_summary.spans, g_summary.lowest_fps, g_summary.slow_spans,
+                     g_summary.spans, g_summary.long_frames, g_summary.busy / g_summary.spans);
+        }
     }
     g_frames = 0;
     std::fill(std::begin(g_blanks), std::end(g_blanks), 0u);

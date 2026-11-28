@@ -9,6 +9,8 @@ namespace xport::pc {
 void log_open(const std::filesystem::path& path);
 void rotate_log(const std::filesystem::path& path);
 void log_line(const char* format, ...);
+// A log line without its leading "[12:34] " (the time since the start), for code that reads the log back.
+const char* without_stamp(const char* line);
 
 // Ends the process at once, every thread with it, like the Xbox's power button. ExitProcess would run the DLLs'
 // detach code and static destructors first: under Wine while the game's threads still run on (one was left
