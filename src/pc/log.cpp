@@ -24,6 +24,8 @@ void elapsed(char* text, size_t size) {
     std::snprintf(text, size, "[%llu:%02llu]", seconds / 60, seconds % 60);
 }
 
+}  // namespace
+
 // What became of the run before, from its log (now <port>.1.log): a report sent after a crash or a freeze comes from
 // the next start, whose own log is clean. Its last stamp is how long it ran.
 std::string previous_session(const std::filesystem::path& path) {
@@ -34,11 +36,13 @@ std::string previous_session(const std::filesystem::path& path) {
     while (std::getline(file, line)) {
         if (line.empty()) continue;
         last = line;
+        if (line.find("session: ended") != std::string::npos) ended = true;
+        // Its own line about the run before it says "froze" or "crashed" too: not this run's.
+        if (line.find("session: the one before") != std::string::npos) continue;
         if (line.find("unhandled exception") != std::string::npos && crash.empty()) crash = line;
         if (line.find("no new frame for") != std::string::npos || line.find("push buffer idle") != std::string::npos) {
             freeze = line;
         }
-        if (line.find("session: ended") != std::string::npos) ended = true;
     }
     if (last.empty()) return {};
     const std::string ran = last[0] == '[' ? last.substr(1, last.find(']') - 1) : "an unknown time";
@@ -56,7 +60,6 @@ std::string previous_session(const std::filesystem::path& path) {
     return "ran " + ran + ", " + outcome;
 }
 
-}  // namespace
 
 void rotate_log(const std::filesystem::path& path) {
     const auto older = [&](int age) {
