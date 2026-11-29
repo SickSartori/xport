@@ -24,6 +24,7 @@
 #include <iterator>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -628,12 +629,13 @@ ViewMemo g_view_memo[512];
 // Every 10 s of frames: the textures unused for a minute are forgotten (the game reuses its memory for new ones, and
 // each kept its GPU copy for ever). Called while presenting, when no CachedTexture& is held and the bound state is
 // forgotten anyway (ForgetBound).
-void forget_unused_textures() {
+// With `all`, every texture (the replacement pictures changed): each is made again at its next draw.
+void forget_unused_textures(bool all = false) {
     constexpr uint64_t kSweepFrames = 600, kUnusedFrames = 3600;
-    if (++g_texture_clock % kSweepFrames) return;
+    if (++g_texture_clock % kSweepFrames && !all) return;
     for (ViewMemo& memo : g_view_memo) memo = ViewMemo{};
     for (auto it = g_textures.begin(); it != g_textures.end();) {
-        it = g_texture_clock - it->second.last_used > kUnusedFrames ? g_textures.erase(it) : std::next(it);
+        it = all || g_texture_clock - it->second.last_used > kUnusedFrames ? g_textures.erase(it) : std::next(it);
     }
     g_enlarger.drop_unwanted([](const TextureKey& key) {
         const auto found = g_textures.find(key);
@@ -1422,7 +1424,11 @@ void refresh_write_tracking() {
 // taken as indices into the game's palette: the picture is larger, the colours stay the game's, as it changes them (a
 // HUD the player colours). <GAME>_DUMP_2D saves such a texture's indices and palette beside its picture.
 std::unordered_map<uint64_t, std::filesystem::path> g_replacements;
-std::string g_extra_replacements;  // renderer_replacement_folder
+std::string g_extra_replacements;  // renderer_replacement_folder, as the pictures in g_replacements were found
+// A folder asked for while the game runs (the player changed the HUD): taken at the next Present, with no draw queued.
+std::mutex g_replacement_folder_mutex;
+std::optional<std::string> g_replacement_folder_asked;
+bool g_replacements_found = false;  // find_replacements has run: a folder asked for later waits for a Present
 
 void find_replacements_in(const std::filesystem::path& folder) {
     std::error_code error;
@@ -1647,7 +1653,14 @@ ID3D11ShaderResourceView* find_texture_view(const TextureStage& stage, bool flat
     g_stats.hash_ticks += ticks() - hash_start;
     cached.checked_generation = g_write_generation;
     if (cached.srv && cached.content_hash == hash) return cached.srv.Get();
-    static const bool replacements = (find_replacements(), !g_replacements.empty());
+    static const bool found_once = [] {
+        std::lock_guard<std::mutex> lock(g_replacement_folder_mutex);
+        find_replacements();
+        g_replacements_found = true;
+        return true;
+    }();
+    (void)found_once;
+    const bool replacements = !g_replacements.empty();
     // The name of replacement and dumped pictures: hash_memory of the texture's own bytes, as in earlier versions.
     static const bool dumping = GetEnvironmentVariableA(XPORT_ENV("DUMP_TEXTURE"), nullptr, 0) != 0 ||
                                 GetEnvironmentVariableA(XPORT_ENV("DUMP_2D"), nullptr, 0) != 0;
@@ -3454,7 +3467,11 @@ void draw_vertex_data(const SurfaceState& surface, const DrawState& state, ID3D1
 
 }  // namespace
 
-void renderer_replacement_folder(const char* name) { g_extra_replacements = name ? name : ""; }
+void renderer_replacement_folder(const char* name) {
+    std::lock_guard<std::mutex> lock(g_replacement_folder_mutex);
+    if (!g_replacements_found) g_extra_replacements = name ? name : "";  // before the first frame: read with the rest
+    else g_replacement_folder_asked = name ? name : "";
+}
 
 bool renderer_load_picture(const std::filesystem::path& file, std::vector<uint8_t>& bgra, UINT& width, UINT& height) {
     return load_picture(file, bgra, width, height);
@@ -4183,7 +4200,20 @@ void renderer_present(uint32_t address, uint32_t width, uint32_t height, uint32_
     ++g_presented;
     g_compile_waited_ms = 0;
     ++g_stats.presents;
-    forget_unused_textures();
+    std::optional<std::string> folder;
+    {
+        std::lock_guard<std::mutex> lock(g_replacement_folder_mutex);
+        folder.swap(g_replacement_folder_asked);
+    }
+    const bool changed = folder && *folder != g_extra_replacements;
+    if (changed) {
+        g_extra_replacements = *folder;
+        g_replacements.clear();
+        find_replacements();
+        log_line("renderer: replacement folder now %s, the textures made again",
+                 folder->empty() ? "none" : folder->c_str());
+    }
+    forget_unused_textures(changed);
     log_statistics();
     const uint64_t overlay_start = ticks();
     if (const RendererOverlay overlay = g_overlay.load(); overlay && g_final_rtv) {

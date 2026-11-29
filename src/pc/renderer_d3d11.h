@@ -138,7 +138,8 @@ void renderer_after_drawing(void (*call)(uint32_t, uint32_t), uint32_t first, ui
 bool renderer_has_fixed_function();
 // One more folder of replacement pictures, read after textures_replace (its pictures win): beside the exe (a set the
 // port ships), then in the data folder (the player's own, over those).
-// For a set the player picks in the settings (mc3port's redrawn original HUD). Call before the first frame.
+// For a set the player picks in the settings (mc3port's redrawn original HUD); "" for none. Called again while the
+// game runs, it applies at the next Present, with every texture made again.
 void renderer_replacement_folder(const char* name);
 // A PNG or JPEG as BGRA, on any thread (the launcher's logo too).
 bool renderer_load_picture(const std::filesystem::path& file, std::vector<uint8_t>& bgra, UINT& width, UINT& height);
