@@ -998,10 +998,14 @@ DepthTarget* get_depth_target(uint32_t address, uint32_t width, uint32_t height)
 // value whatever the scale. Large differences (an object in front of another) are left out, so outlines get no halo:
 // left out of the average too, not counted as open. Counted as open, they lightened a shaded wall wherever its
 // samples reached a figure in front of it: a pale box, the radius wide, around Midnight Club 3's pedestrians and
-// lamp posts at night.
+// lamp posts at night. "Large" is measured against what a corner gives at that distance on screen: with fixed limits
+// (dark from 2.5%, an outline from 15%) a pedestrian a metre before a wall, 3% nearer, made that wall a corner in each
+// of the 12 directions, grey copies of the figure beside it (mc3port issue 33). The same 12 directions for every
+// pixel leave lines where the depth steps a little (shutters, feet on the pavement): the occlusion goes into a texture
+// of its own first, and a second pass blurs it over the pixels of about the same depth as it darkens the scene.
 
 constexpr char kOcclusionPixelShader[] = R"(
-cbuffer Occlusion : register(b0) { float radius; float strength; float2 unused; };
+cbuffer Occlusion : register(b0) { float radius; float strength; float height; float step; };
 Texture2D<float> depth : register(t0);
 float4 main(float4 position : SV_Position) : SV_Target {
     const int2 p = int2(position.xy);
@@ -1017,8 +1021,11 @@ float4 main(float4 position : SV_Position) : SV_Target {
         const float one = 1 - depth.Load(int3(p + o, 0));
         const float two = 1 - depth.Load(int3(p - o, 0));
         const float crease = ((one + two) * 0.5 - centre) / centre;  // > 0: the pixel lies behind its neighbours
-        const float weight = 1 - smoothstep(0.15, 0.4, crease);    // 0: across an outline
-        occlusion += saturate(crease * 40) * weight;
+        // A corner's crease grows with the neighbours' distance on screen: about that distance over the focal length
+        // (some 1.2 heights), whatever the resolution. Fully dark there; an outline beyond 1.5 to 3 times it.
+        const float corner = length(float2(o)) / (1.2 * height);
+        const float weight = 1 - smoothstep(1.5 * corner, 3 * corner, crease);  // 0: across an outline
+        occlusion += saturate(crease / corner) * weight;
         counted += weight;
     }
     // At least 3 of 12: a pixel nearly surrounded by outlines stays lighter rather than take one direction's value.
@@ -1027,11 +1034,42 @@ float4 main(float4 position : SV_Position) : SV_Target {
 }
 )";
 
+// The occlusion blurred over 5x5 pixels `step` apart, each counted by its distance and by how near its depth is to
+// the pixel's (2% apart: a tenth as much), and applied to the scene.
+constexpr char kOcclusionBlurPixelShader[] = R"(
+cbuffer Occlusion : register(b0) { float radius; float strength; float height; float step; };
+Texture2D<float> occlusion : register(t0);
+Texture2D<float> depth : register(t1);
+float4 main(float4 position : SV_Position) : SV_Target {
+    const int2 p = int2(position.xy);
+    const float centre = max(1 - depth.Load(int3(p, 0)), 1e-6);
+    float sum = 0, weights = 0;
+    [unroll] for (int y = -2; y <= 2; ++y) {
+        [unroll] for (int x = -2; x <= 2; ++x) {
+            const int2 at = p + int2(x, y) * int(step);
+            const float near = min(abs(max(1 - depth.Load(int3(at, 0)), 1e-6) - centre) / centre / 0.02, 30);
+            const float weight = exp(-(x * x + y * y) / 4.5) * exp(-near * near);
+            sum += occlusion.Load(int3(at, 0)) * weight;
+            weights += weight;
+        }
+    }
+    const float light = sum / weights;
+    return float4(light, light, light, 1);
+}
+)";
+
 struct OcclusionConstants {
-    float radius, strength, unused[2];
+    float radius, strength, height, step;
 };
 
 ComPtr<ID3D11PixelShader> g_occlusion_pixel_shader;
+ComPtr<ID3D11PixelShader> g_occlusion_blur_pixel_shader;
+struct OcclusionTexture {  // the occlusion before its blur, as large as the scene's target
+    ComPtr<ID3D11Texture2D> texture;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    UINT width = 0, height = 0;
+} g_occlusion_texture;
 ComPtr<ID3D11Buffer> g_occlusion_constants;
 ComPtr<ID3D11BlendState> g_multiply_blend;  // destination colour times the source (alpha untouched)
 std::atomic<bool> g_effects_enabled{true};  // F10
@@ -1078,31 +1116,62 @@ constexpr uint32_t kOverscan = 48;                    // 1 / kOverscan of each s
 void apply_occlusion(Target& target, DepthTarget& depth) {
     const ForgetBound forget;
     const float strength = setting("ambient_occlusion");
-    if (strength <= 0 || !g_occlusion_pixel_shader || !depth.srv || !g_effects_enabled) return;
-    const OcclusionConstants constants{setting("ambient_occlusion_radius") * 14.0f * g_scale, std::min(strength, 1.0f)};
+    if (strength <= 0 || !g_occlusion_pixel_shader || !g_occlusion_blur_pixel_shader || !depth.srv || !g_effects_enabled) {
+        return;
+    }
+    const UINT width = static_cast<UINT>(scaled(target.width)), height = static_cast<UINT>(scaled(target.height));
+    if (g_occlusion_texture.width != width || g_occlusion_texture.height != height) {
+        g_occlusion_texture = {};
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = width;
+        desc.Height = height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R16_UNORM;  // 8 bits left steps in the soft gradients
+        desc.SampleDesc.Count = 1;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (const HRESULT hr = g_device->CreateTexture2D(&desc, nullptr, &g_occlusion_texture.texture); FAILED(hr)) {
+            log_resource_failure("the occlusion's texture", hr, desc);
+            return;
+        }
+        g_device->CreateRenderTargetView(g_occlusion_texture.texture.Get(), nullptr, &g_occlusion_texture.rtv);
+        g_device->CreateShaderResourceView(g_occlusion_texture.texture.Get(), nullptr, &g_occlusion_texture.srv);
+        g_occlusion_texture.width = width, g_occlusion_texture.height = height;
+    }
+    const OcclusionConstants constants{setting("ambient_occlusion_radius") * 14.0f * g_scale, std::min(strength, 1.0f),
+                                       static_cast<float>(height), std::max(1.0f, std::round(g_scale))};
     g_context->UpdateSubresource(g_occlusion_constants.Get(), 0, nullptr, &constants, 0, 0);
-    ID3D11RenderTargetView* rtv = target.rtv.Get();
-    g_context->OMSetRenderTargets(1, &rtv, nullptr);  // the depth is read, not bound
-    // <GAME>_AO_VIEW=1: the occlusion alone, in grey, instead of the scene (to tune it).
-    static const bool view_only = GetEnvironmentVariableA(XPORT_ENV("AO_VIEW"), nullptr, 0) != 0;
-    g_context->OMSetBlendState(view_only ? nullptr : g_multiply_blend.Get(), nullptr, 0xFFFFFFFF);
     g_context->OMSetDepthStencilState(nullptr, 0);
-    const D3D11_VIEWPORT viewport{0, 0, scaled_float(target.width), scaled_float(target.height), 0, 1};
+    const D3D11_VIEWPORT viewport{0, 0, static_cast<float>(width), static_cast<float>(height), 0, 1};
     g_context->RSSetViewports(1, &viewport);
-    const D3D11_RECT all{0, 0, scaled(target.width), scaled(target.height)};
+    const D3D11_RECT all{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
     g_context->RSSetScissorRects(1, &all);
     g_context->RSSetState(g_rasterizer.Get());
     g_context->IASetInputLayout(nullptr);
     g_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     g_context->VSSetShader(g_clear_vertex_shader.Get(), nullptr, 0);
-    g_context->PSSetShader(g_occlusion_pixel_shader.Get(), nullptr, 0);
     ID3D11Buffer* buffer = g_occlusion_constants.Get();
     g_context->PSSetConstantBuffers(0, 1, &buffer);
+    // The occlusion, into its texture.
+    ID3D11RenderTargetView* rtv = g_occlusion_texture.rtv.Get();
+    g_context->OMSetRenderTargets(1, &rtv, nullptr);  // the depth is read, not bound
+    g_context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+    g_context->PSSetShader(g_occlusion_pixel_shader.Get(), nullptr, 0);
     ID3D11ShaderResourceView* source = depth.srv.Get();
     g_context->PSSetShaderResources(0, 1, &source);
     g_context->Draw(3, 0);
-    ID3D11ShaderResourceView* none = nullptr;
-    g_context->PSSetShaderResources(0, 1, &none);
+    // Blurred, onto the scene. <GAME>_AO_VIEW=1: the occlusion alone, in grey, instead of the scene (to tune it).
+    ID3D11ShaderResourceView* none[2] = {};
+    g_context->PSSetShaderResources(0, 2, none);
+    rtv = target.rtv.Get();
+    g_context->OMSetRenderTargets(1, &rtv, nullptr);
+    static const bool view_only = GetEnvironmentVariableA(XPORT_ENV("AO_VIEW"), nullptr, 0) != 0;
+    g_context->OMSetBlendState(view_only ? nullptr : g_multiply_blend.Get(), nullptr, 0xFFFFFFFF);
+    g_context->PSSetShader(g_occlusion_blur_pixel_shader.Get(), nullptr, 0);
+    ID3D11ShaderResourceView* sources[2] = {g_occlusion_texture.srv.Get(), depth.srv.Get()};
+    g_context->PSSetShaderResources(0, 2, sources);
+    g_context->Draw(3, 0);
+    g_context->PSSetShaderResources(0, 2, none);
 }
 
 // --- the depth buffer read as a colour texture ---
@@ -2933,6 +3002,8 @@ bool renderer_start(HWND window) {
     pixel(kBlurPixelShader, sizeof(kBlurPixelShader) - 1, "bloom blur pixel", g_blur_pixel_shader);
     pixel(kFinalPixelShader, sizeof(kFinalPixelShader) - 1, "final pixel", g_final_pixel_shader);
     pixel(kOcclusionPixelShader, sizeof(kOcclusionPixelShader) - 1, "occlusion pixel", g_occlusion_pixel_shader);
+    pixel(kOcclusionBlurPixelShader, sizeof(kOcclusionBlurPixelShader) - 1, "occlusion blur pixel",
+          g_occlusion_blur_pixel_shader);
     pixel(kDepthColourPixelShader, sizeof(kDepthColourPixelShader) - 1, "depth as colour pixel",
           g_depth_colour_pixel_shader);
     pixel(kColourToDepthPixelShader, sizeof(kColourToDepthPixelShader) - 1, "colour to depth pixel",
