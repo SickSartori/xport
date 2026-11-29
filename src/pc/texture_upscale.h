@@ -15,7 +15,7 @@ namespace xport::pc {
 // layout is unknown. `scene`: a texture of the 3D scene (setting sharp_textures): it repeats across its edges, and is
 // enlarged less than the HUD's; `lower` are the game's own lower levels, kept below the enlarged ones.
 std::vector<TextureImage> upscale_texture(const TextureImage& image, bool scene,
-                                          const std::vector<TextureImage>& lower = {});
+                                          const std::vector<TextureImage>& lower = {}, bool named = false);
 // The texture as BGRA8, its colour as stored (not premultiplied); Unsupported for a layout that is not read here.
 TextureImage texture_bgra(const TextureImage& image);
 

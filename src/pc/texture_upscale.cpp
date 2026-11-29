@@ -285,7 +285,8 @@ TextureImage texture_bgra(const TextureImage& image) {
     return to_bgra(picture);
 }
 
-std::vector<TextureImage> upscale_texture(const TextureImage& image, bool scene, const std::vector<TextureImage>& lower) {
+std::vector<TextureImage> upscale_texture(const TextureImage& image, bool scene, const std::vector<TextureImage>& lower,
+                                          bool named) {
     if (image.width < 4 || image.height < 4) return {};
     const uint32_t largest = std::max(image.width, image.height);
     if (largest > 512) return {};
@@ -298,7 +299,8 @@ std::vector<TextureImage> upscale_texture(const TextureImage& image, bool scene,
     picture = twice(picture);
     std::vector<TextureImage> levels{to_bgra(picture)};
     // The four times larger level goes on top; `picture` stays the twice larger one, which the levels below go on from.
-    if (largest <= (scene ? 64u : 128u)) levels.insert(levels.begin(), to_bgra(twice(picture)));
+    // A texture the game names (renderer_game_enlarge: MC3's car livery, 256 texels over a whole car) four times too.
+    if (largest <= (scene ? 64u : named ? 256u : 128u)) levels.insert(levels.begin(), to_bgra(twice(picture)));
     if (scene) {
         // Below the enlarged levels come the game's own, as they are: from afar the scene looks as it did (the game's
         // lower levels are not its top one made smaller: a road's are smoother and lighter, and with ours made from

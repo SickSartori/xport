@@ -446,7 +446,7 @@ public:
     // `scene`: a texture of the 3D scene. Those come by the hundred on entering a place, so they get more threads,
     // below the game's in priority; the HUD's go first.
     void request(const TextureKey& key, uint64_t hash, const TextureImage& image, bool scene,
-                 const std::vector<TextureImage>& lower) {
+                 const std::vector<TextureImage>& lower, bool named = false) {
         std::lock_guard<std::mutex> lock(mutex_);
         const unsigned wanted = scene ? std::clamp(std::thread::hardware_concurrency() / 4, 1u, 3u) : 1u;
         for (; started_ < wanted; ++started_) {
@@ -455,8 +455,8 @@ public:
                 run();
             }).detach();
         }
-        if (scene) queue_.push_back({key, hash, image, scene, lower});
-        else queue_.push_front({key, hash, image, scene, {}});
+        if (scene) queue_.push_back({key, hash, image, scene, lower, named});
+        else queue_.push_front({key, hash, image, scene, {}, named});
         wake_.notify_one();
     }
     // True once the texture `key` with content `hash` is done; `levels` empty when it was not worth enlarging. A
@@ -484,6 +484,7 @@ private:
         TextureImage image;
         bool scene = false;
         std::vector<TextureImage> lower;  // the game's own lower levels (scene)
+        bool named = false;               // renderer_game_enlarge: four times up to 256 texels
     };
     void run() {
         for (;;) {
@@ -494,7 +495,7 @@ private:
                 job = std::move(queue_.front());
                 queue_.pop_front();
             }
-            std::vector<TextureImage> levels = upscale_texture(job.image, job.scene, job.lower);
+            std::vector<TextureImage> levels = upscale_texture(job.image, job.scene, job.lower, job.named);
             std::lock_guard<std::mutex> lock(mutex_);
             done_[job.key] = {job.hash, std::move(levels)};
         }
@@ -1857,7 +1858,7 @@ ID3D11ShaderResourceView* find_texture_view(const TextureStage& stage, bool flat
     cached.content_hash = hash;
     if (enlarge && (enlarge_2d || g_enlarged_bytes < kEnlargedBudget)) {
         cached.waiting = true;
-        g_enlarger.request(key, hash, image, !enlarge_2d, lower_levels);
+        g_enlarger.request(key, hash, image, !enlarge_2d, lower_levels, !flat && renderer_game_enlarge(d));
     }
     return cached.srv.Get();
 }
