@@ -2279,10 +2279,12 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     const float weights[3] = {0.2270270270, 0.3162162162, 0.0702702703};
     const float offsets[3] = {0.0, 1.3846153846, 3.2307692308};
     const float2 step = direction * source_texel;
-    float4 sum = source.SampleLevel(filtered, uv, 0) * weights[0];
+    // output_texel is here the last coordinate in use: a target's texture can be larger than its picture, and what
+    // lies beyond must not be blurred into its edge.
+    float4 sum = source.SampleLevel(filtered, min(uv, output_texel), 0) * weights[0];
     [unroll] for (int i = 1; i < 3; ++i) {
-        sum += source.SampleLevel(filtered, uv + step * offsets[i], 0) * weights[i];
-        sum += source.SampleLevel(filtered, uv - step * offsets[i], 0) * weights[i];
+        sum += source.SampleLevel(filtered, min(uv + step * offsets[i], output_texel), 0) * weights[i];
+        sum += source.SampleLevel(filtered, min(uv - step * offsets[i], output_texel), 0) * weights[i];
     }
     return sum;
 }
@@ -2443,6 +2445,8 @@ void soften_target(Target& target, float radius) {
         }
     }
     PostConstants constants{};
+    constants.output_texel[0] = (scaled(target.width) - 1.0f) / desc.Width;  // the last texel of the picture, see the shader
+    constants.output_texel[1] = (scaled(target.height) - 1.0f) / desc.Height;
     const float step = radius / 3.23f;  // in the game's pixels: the outer taps are 3.23 steps away
     const D3D11_VIEWPORT small_area{0, 0, static_cast<float>(width), static_cast<float>(height), 0, 1};
     const D3D11_VIEWPORT whole{0, 0, static_cast<float>(desc.Width), static_cast<float>(desc.Height), 0, 1};
