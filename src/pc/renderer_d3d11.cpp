@@ -2269,6 +2269,26 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 }
 )";
 
+// The same blur over all four channels (renderer_soften_target): a count kept in alpha is blurred with the colour.
+constexpr char kSoftenPixelShader[] = R"(
+cbuffer Post : register(b0) { float2 source_texel; float2 output_texel; float sharpen, bloom, threshold, saturation;
+                              float contrast, vignette; float2 direction; float grade, gamma, brightness, unused; };
+Texture2D source : register(t0);
+SamplerState filtered : register(s0);
+float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    const float weights[3] = {0.2270270270, 0.3162162162, 0.0702702703};
+    const float offsets[3] = {0.0, 1.3846153846, 3.2307692308};
+    const float2 step = direction * source_texel;
+    float4 sum = source.SampleLevel(filtered, uv, 0) * weights[0];
+    [unroll] for (int i = 1; i < 3; ++i) {
+        sum += source.SampleLevel(filtered, uv + step * offsets[i], 0) * weights[i];
+        sum += source.SampleLevel(filtered, uv - step * offsets[i], 0) * weights[i];
+    }
+    return sum;
+}
+)";
+ComPtr<ID3D11PixelShader> g_soften_pixel_shader;
+
 constexpr char kFinalPixelShader[] = R"(
 cbuffer Post : register(b0) { float2 source_texel; float2 output_texel; float sharpen, bloom, threshold, saturation;
                               float contrast, vignette; float2 direction; float grade, gamma, brightness, unused; };
@@ -2390,6 +2410,39 @@ void make_glow(ID3D11ShaderResourceView* frame, uint32_t frame_width, uint32_t f
     source = g_bloom_srv[2].Get();
     constants.direction_x = 0, constants.direction_y = 2;
     post_pass(g_bloom_rtv[3].Get(), eighth, g_blur_pixel_shader.Get(), &source, 1, constants);
+}
+
+// Blurs a render target in place, all four channels, over about `radius` of the game's pixels each way (two passes
+// through a scratch target of its size and format). For a game's own buffer whose steps show at a high internal
+// resolution: Midnight Club 3 counts its headlights' light in shells, sharp-edged once enlarged (mc3port issue 31).
+// It binds its own state: call it before a draw's state is bound (renderer_game_narrowing is called there).
+void soften_target(Target& target, float radius) {
+    static Target scratch;
+    D3D11_TEXTURE2D_DESC desc{}, have{};
+    target.texture->GetDesc(&desc);
+    if (scratch.texture) scratch.texture->GetDesc(&have);
+    if (!scratch.texture || have.Width != desc.Width || have.Height != desc.Height || have.Format != desc.Format) {
+        scratch = {};
+        desc.MipLevels = 1;
+        desc.MiscFlags = 0;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (const HRESULT hr = g_device->CreateTexture2D(&desc, nullptr, &scratch.texture); FAILED(hr)) {
+            log_resource_failure("the scratch target of a blur", hr, desc);
+            return;
+        }
+        g_device->CreateRenderTargetView(scratch.texture.Get(), nullptr, &scratch.rtv);
+        g_device->CreateShaderResourceView(scratch.texture.Get(), nullptr, &scratch.srv);
+    }
+    PostConstants constants{};
+    constants.source_texel[0] = 1.0f / desc.Width, constants.source_texel[1] = 1.0f / desc.Height;
+    const float step = radius * g_scale / 3.23f;  // the outer taps are 3.23 steps away
+    const D3D11_VIEWPORT whole{0, 0, static_cast<float>(desc.Width), static_cast<float>(desc.Height), 0, 1};
+    ID3D11ShaderResourceView* source = target.srv.Get();
+    constants.direction_x = step, constants.direction_y = 0;
+    post_pass(scratch.rtv.Get(), whole, g_soften_pixel_shader.Get(), &source, 1, constants);
+    source = scratch.srv.Get();
+    constants.direction_x = 0, constants.direction_y = step;
+    post_pass(target.rtv.Get(), whole, g_soften_pixel_shader.Get(), &source, 1, constants);
 }
 
 PostConstants effect_settings() {
@@ -3001,6 +3054,7 @@ bool renderer_start(HWND window) {
     };
     pixel(kBrightPixelShader, sizeof(kBrightPixelShader) - 1, "bloom bright pixel", g_bright_pixel_shader);
     pixel(kBlurPixelShader, sizeof(kBlurPixelShader) - 1, "bloom blur pixel", g_blur_pixel_shader);
+    pixel(kSoftenPixelShader, sizeof(kSoftenPixelShader) - 1, "soften pixel", g_soften_pixel_shader);
     pixel(kFinalPixelShader, sizeof(kFinalPixelShader) - 1, "final pixel", g_final_pixel_shader);
     pixel(kOcclusionPixelShader, sizeof(kOcclusionPixelShader) - 1, "occlusion pixel", g_occlusion_pixel_shader);
     pixel(kOcclusionBlurPixelShader, sizeof(kOcclusionBlurPixelShader) - 1, "occlusion blur pixel",
@@ -3994,6 +4048,11 @@ void renderer_draw(const SurfaceState& surface, const DrawState& state, const st
     g_context->VSSetShader(g_vertex_shader.Get(), nullptr, 0);
     g_context->Draw(static_cast<UINT>(triangles.size()), first_vertex);
     part(4);
+}
+
+void renderer_soften_target(uint32_t address, float radius) {
+    const auto found = g_targets.find(address);
+    if (found != g_targets.end() && g_soften_pixel_shader && radius > 0) soften_target(found->second, radius);
 }
 
 void renderer_dump_target(uint32_t address, const char* prefix) {
