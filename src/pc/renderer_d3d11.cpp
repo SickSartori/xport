@@ -2417,31 +2417,48 @@ void make_glow(ID3D11ShaderResourceView* frame, uint32_t frame_width, uint32_t f
 // resolution: Midnight Club 3 counts its headlights' light in shells, sharp-edged once enlarged (mc3port issue 31).
 // It binds its own state: call it before a draw's state is bound (renderer_game_narrowing is called there).
 void soften_target(Target& target, float radius) {
-    static Target scratch;
+    // Blurred at the game's own size and enlarged back, as the Xbox's small picture did: at the internal resolution
+    // the same blur needed taps several texels apart, which left faint copies of every edge (a grain around figures).
+    static Target scratch[2];
     D3D11_TEXTURE2D_DESC desc{}, have{};
     target.texture->GetDesc(&desc);
-    if (scratch.texture) scratch.texture->GetDesc(&have);
-    if (!scratch.texture || have.Width != desc.Width || have.Height != desc.Height || have.Format != desc.Format) {
-        scratch = {};
-        desc.MipLevels = 1;
-        desc.MiscFlags = 0;
-        desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        if (const HRESULT hr = g_device->CreateTexture2D(&desc, nullptr, &scratch.texture); FAILED(hr)) {
-            log_resource_failure("the scratch target of a blur", hr, desc);
-            return;
+    const UINT width = std::max<UINT>(1, std::lround(desc.Width / g_scale));
+    const UINT height = std::max<UINT>(1, std::lround(desc.Height / g_scale));
+    if (scratch[0].texture) scratch[0].texture->GetDesc(&have);
+    if (!scratch[0].texture || have.Width != width || have.Height != height || have.Format != desc.Format) {
+        D3D11_TEXTURE2D_DESC reduced = desc;
+        reduced.Width = width, reduced.Height = height;
+        reduced.MipLevels = 1;
+        reduced.MiscFlags = 0;
+        reduced.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        for (Target& s : scratch) {
+            s = {};
+            if (const HRESULT hr = g_device->CreateTexture2D(&reduced, nullptr, &s.texture); FAILED(hr)) {
+                log_resource_failure("the scratch target of a blur", hr, reduced);
+                scratch[0] = {};
+                return;
+            }
+            g_device->CreateRenderTargetView(s.texture.Get(), nullptr, &s.rtv);
+            g_device->CreateShaderResourceView(s.texture.Get(), nullptr, &s.srv);
         }
-        g_device->CreateRenderTargetView(scratch.texture.Get(), nullptr, &scratch.rtv);
-        g_device->CreateShaderResourceView(scratch.texture.Get(), nullptr, &scratch.srv);
     }
     PostConstants constants{};
-    constants.source_texel[0] = 1.0f / desc.Width, constants.source_texel[1] = 1.0f / desc.Height;
-    const float step = radius * g_scale / 3.23f;  // the outer taps are 3.23 steps away
+    const float step = radius / 3.23f;  // in the game's pixels: the outer taps are 3.23 steps away
+    const D3D11_VIEWPORT small_area{0, 0, static_cast<float>(width), static_cast<float>(height), 0, 1};
     const D3D11_VIEWPORT whole{0, 0, static_cast<float>(desc.Width), static_cast<float>(desc.Height), 0, 1};
+    // Reduced, blurred across.
     ID3D11ShaderResourceView* source = target.srv.Get();
-    constants.direction_x = step, constants.direction_y = 0;
-    post_pass(scratch.rtv.Get(), whole, g_soften_pixel_shader.Get(), &source, 1, constants);
-    source = scratch.srv.Get();
+    constants.source_texel[0] = 1.0f / desc.Width, constants.source_texel[1] = 1.0f / desc.Height;
+    constants.direction_x = step * g_scale, constants.direction_y = 0;
+    post_pass(scratch[0].rtv.Get(), small_area, g_soften_pixel_shader.Get(), &source, 1, constants);
+    // Blurred down.
+    source = scratch[0].srv.Get();
+    constants.source_texel[0] = 1.0f / width, constants.source_texel[1] = 1.0f / height;
     constants.direction_x = 0, constants.direction_y = step;
+    post_pass(scratch[1].rtv.Get(), small_area, g_soften_pixel_shader.Get(), &source, 1, constants);
+    // Enlarged back, smoothly (no direction: the five taps are one).
+    source = scratch[1].srv.Get();
+    constants.direction_y = 0;
     post_pass(target.rtv.Get(), whole, g_soften_pixel_shader.Get(), &source, 1, constants);
 }
 
