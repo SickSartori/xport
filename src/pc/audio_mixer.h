@@ -94,9 +94,14 @@ struct Voice {
     float stream_previous[2] = {};  // each channel's sample before the current frame, for the interpolation
     bool end_of_stream = false;  // Discontinuity: stop when the packets run out instead of starving
     bool stream_fed = false;     // a packet has come since the last flush
-    // Stopped by an asynchronous flush: packets are handed back unplayed until the stream is set up again. XACT keeps
-    // refilling a stopped stream until it sees it is no longer playing; playing them restarted the stopped music.
+    // Stopped by an asynchronous flush: packets are kept unplayed (handed_back) until the stream is set up again.
+    // XACT keeps refilling a stopped stream until it sees it is no longer playing; playing them restarted the stopped
+    // music.
     bool stopped_by_flush = false;
+    // Packets given to a stream stopped by a flush, held unplayed until the stream is flushed, released or set up
+    // again. Handed back at once, XACT found its packet free again and decoded the next one: forty to sixty WMA
+    // packets in a row on the game's thread at every song change in Midnight Club 3.
+    std::vector<StreamPacket> handed_back;
 
     bool playing = false;  // streams: from the first packet until flushed or ended (XACT polls it)
     bool looping = false;
