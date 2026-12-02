@@ -23,6 +23,7 @@ add_library(xportcore STATIC
 target_include_directories(xportcore PUBLIC ${XPORT_DIR}/src)
 
 set(XPORT_RUNTIME_SOURCES
+    ${XPORT_DIR}/src/pc/achievements.cpp
     ${XPORT_DIR}/src/pc/crash_report.cpp
     ${XPORT_DIR}/src/pc/exec_memory.cpp
     ${XPORT_DIR}/src/pc/fs_patch.cpp
@@ -49,6 +50,12 @@ set(XPORT_RUNTIME_SOURCES
     ${XPORT_DIR}/src/pc/upscale_bridge.cpp
     ${XPORT_DIR}/src/pc/xbox_thread.cpp
 )
+
+# Recomp Achievements' SDK (C, with rcheevos and cJSON; third_party/rl_achievements): the game links rl_achievements
+# into its runtime, for src/pc/achievements.cpp.
+if(NOT TARGET rl_achievements)
+    add_subdirectory(${XPORT_DIR}/third_party/rl_achievements ${CMAKE_BINARY_DIR}/rl_achievements EXCLUDE_FROM_ALL)
+endif()
 
 # The game's names in the library's files and switches (src/pc/port.h). Also used for its tests.
 function(xport_identity target name name_upper env_prefix)

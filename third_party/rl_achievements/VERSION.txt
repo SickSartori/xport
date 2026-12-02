@@ -1,0 +1,2 @@
+Recomp Achievements SDK (sdk/ of https://github.com/elripalda/RecompAchievements), commit ba51afd, 2 December 2026.
+Copied whole but for sdk/bridges; LICENSE is the repository's.
