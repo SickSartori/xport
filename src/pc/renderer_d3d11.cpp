@@ -1514,7 +1514,9 @@ void find_replacements_in(const std::filesystem::path& folder) {
 }
 
 void find_replacements() {
-    find_replacements_in(program_directory() / "textures_port");  // what the port ships for every HUD (its logo); the next ones win
+    // What the port ships for every HUD (its logo), with the setting port_logo on (a port with neither has none);
+    // the next ones win.
+    if (setting_at_start("port_logo") != 0) find_replacements_in(program_directory() / "textures_port");
     find_replacements_in(data_directory() / "textures_replace");
     if (!g_extra_replacements.empty()) {
         find_replacements_in(program_directory() / g_extra_replacements);  // the set the port ships, beside its exe
