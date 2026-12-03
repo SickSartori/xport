@@ -687,6 +687,7 @@ bool g_queue_on = false;  // draws and clears go to the render thread (see "the 
 struct QueueWaits {
     uint32_t flushes = 0, waited_flushes = 0;
     uint64_t flush_ticks = 0, full_ticks = 0;
+    uint32_t whole_constants = 0, small_constants = 0, wrong_constants = 0;  // queued draws (wrong: setting check only)
 };
 QueueWaits g_queue_waits;
 
@@ -723,6 +724,9 @@ void log_statistics() {
                  "room in the queue",
                  milliseconds(g_queue_waits.flush_ticks) / seconds, g_queue_waits.waited_flushes / seconds,
                  g_queue_waits.flushes / seconds, milliseconds(g_queue_waits.full_ticks) / seconds);
+        log_line("renderer: render thread: constants queued whole %.0f, only the per-draw parts %.0f draws a second%s",
+                 g_queue_waits.whole_constants / seconds, g_queue_waits.small_constants / seconds,
+                 g_queue_waits.wrong_constants ? "; WRONG transform generation, see above" : "");
         g_queue_waits = {};
     }
     g_stats = {};
@@ -3523,8 +3527,63 @@ uint32_t ring_append(RingBuffer& ring, const void* data, uint32_t bytes, UINT bi
 }
 
 RingBuffer g_attribute_ring, g_index_ring;
-FixedFunctionConstants g_fixed_function_uploaded{};
-bool g_fixed_function_valid = false;
+
+// A draw's vertex shader constants as last given (the render thread's copy, or the GPU thread's with no render thread),
+// and whether the buffer on the GPU still has to get them. A queued draw whose transform did not change carries only
+// the parts below, the rest is this copy's.
+template <typename Constants>
+struct ConstantsShadow {
+    Constants values{};
+    bool valid = false, dirty = false;
+};
+ConstantsShadow<FixedFunctionConstants> g_fixed_function_shadow;
+
+// The parts of a draw's constants that change with every draw whatever the transform: what the port sets per draw (the
+// attributes' layout and defaults) and the small state at the end.
+struct ByteRange {
+    uint32_t offset, bytes;
+};
+template <typename Constants>
+constexpr ByteRange kPerDrawParts[2] = {};
+template <>
+constexpr ByteRange kPerDrawParts<FixedFunctionConstants>[2] = {
+    {offsetof(FixedFunctionConstants, attribute_default),
+     offsetof(FixedFunctionConstants, light) - offsetof(FixedFunctionConstants, attribute_default)},
+    {offsetof(FixedFunctionConstants, viewport_offset),
+     sizeof(FixedFunctionConstants) - offsetof(FixedFunctionConstants, viewport_offset)}};
+template <>
+constexpr ByteRange kPerDrawParts<ProgramConstants>[2] = {
+    {offsetof(ProgramConstants, attribute_default), sizeof(ProgramConstants) - offsetof(ProgramConstants, attribute_default)},
+    {0, 0}};
+
+template <typename Constants>
+void copy_per_draw_parts(Constants& to, const Constants& from) {
+    for (const ByteRange& part : kPerDrawParts<Constants>) {
+        std::memcpy(reinterpret_cast<uint8_t*>(&to) + part.offset, reinterpret_cast<const uint8_t*>(&from) + part.offset,
+                    part.bytes);
+    }
+}
+
+// Takes a draw's constants into `shadow`: whole, or with `same_transform` only the per-draw parts (the rest is unchanged).
+template <typename Constants>
+void take_constants(ConstantsShadow<Constants>& shadow, const Constants& constants, bool same_transform) {
+    if (same_transform && shadow.valid) {
+        for (const ByteRange& part : kPerDrawParts<Constants>) {
+            uint8_t* to = reinterpret_cast<uint8_t*>(&shadow.values) + part.offset;
+            const uint8_t* from = reinterpret_cast<const uint8_t*>(&constants) + part.offset;
+            if (part.bytes && std::memcmp(to, from, part.bytes) != 0) {
+                std::memcpy(to, from, part.bytes);
+                shadow.dirty = true;
+            }
+        }
+        return;
+    }
+    if (!shadow.valid || std::memcmp(&shadow.values, &constants, sizeof(constants)) != 0) {
+        shadow.values = constants;
+        shadow.dirty = true;
+    }
+    shadow.valid = true;
+}
 
 // Vertex programs translated to HLSL, by VertexProgram key. Compiled on helper threads, and kept on disk so that
 // later runs find them at once; until ready (or if they do not compile) the CPU runs the program.
@@ -3535,14 +3594,13 @@ struct ProgramShader {
 std::mutex g_program_mutex;
 std::unordered_map<uint64_t, ProgramShader> g_program_shaders;  // under g_program_mutex
 
-ProgramConstants g_program_uploaded{};
-bool g_program_valid = false;
+ConstantsShadow<ProgramConstants> g_program_shadow;
 
 // A draw whose vertex shader reads the guest's vertex bytes (kVertexDataShader): uploads them and the indices,
-// and the shader's constants (b1) when they differ from the last ones uploaded into `buffer`.
+// and the shader's constants (b1) when they changed since the last ones uploaded into `buffer` (take_constants).
 template <typename Constants>
 void draw_vertex_data(const SurfaceState& surface, const DrawState& state, ID3D11VertexShader* shader,
-                      ID3D11Buffer* buffer, const Constants& constants, Constants& uploaded, bool& valid,
+                      ID3D11Buffer* buffer, ConstantsShadow<Constants>& constants,
                       const void* vertex_data, uint32_t vertex_bytes, const uint32_t* indices, uint32_t index_count) {
     if (!index_count || !shader) return;
     const uint64_t draw_start = ticks();
@@ -3569,10 +3627,9 @@ void draw_vertex_data(const SurfaceState& surface, const DrawState& state, ID3D1
     if (index_offset == ~0u) return;
     upload_part(1);
     // The transform state changes far less often than draws: uploaded only when different.
-    if (!valid || std::memcmp(&constants, &uploaded, sizeof(constants)) != 0) {
-        g_context->UpdateSubresource(buffer, 0, nullptr, &constants, 0, 0);
-        uploaded = constants;
-        valid = true;
+    if (constants.dirty) {
+        g_context->UpdateSubresource(buffer, 0, nullptr, &constants.values, 0, 0);
+        constants.dirty = false;
     }
     upload_part(2);
     const uint32_t draw_constants[4] = {first, 0, 0, 0};
@@ -3671,11 +3728,12 @@ struct QueuedClear {
 
 template <typename Constants>
 struct QueuedDraw {
-    Constants constants;  // first: aligned to 16 bytes like the record
+    Constants constants;  // first: aligned to 16 bytes like the record; with same_transform only kPerDrawParts written
     SurfaceState surface;
     DrawState state;
     uint64_t key;  // the vertex program's (kProgram)
     uint32_t vertex_bytes, index_count;
+    uint32_t same_transform;
 };
 
 // A power of two, small enough to stay in the processor's cache: the two threads go round the same few megabytes.
@@ -3736,10 +3794,16 @@ void note_queued_draw(const SurfaceState& surface, const DrawState& state) {
     if (scene_draw && surface.zeta_address && width >= 640) g_queued_scenes[surface.zeta_address] = true;
 }
 
+// The transform generation of the last draw queued of each kind (fixed function, vertex program), on the GPU thread.
+uint32_t g_queued_generation[2] = {};
+// Debugging, XPORT's CHECK_CONSTANTS in the environment: each queued draw's constants kept whole, to log a draw whose
+// transform generation said "unchanged" when its constants were not.
+const bool g_check_constants = GetEnvironmentVariableA(XPORT_ENV("CHECK_CONSTANTS"), nullptr, 0) != 0;
+
 template <typename Constants>
 bool queue_draw(Queued kind, const SurfaceState& surface, const DrawState& state, uint64_t key,
                 const Constants& constants, const void* vertex_data, uint32_t vertex_bytes,
-                const std::vector<uint32_t>& indices) {
+                const std::vector<uint32_t>& indices, uint32_t transform_generation) {
     const uint32_t vertex_room = (vertex_bytes + 3) & ~3u;
     const uint64_t bytes64 = (sizeof(QueuedHeader) + sizeof(QueuedDraw<Constants>) + uint64_t{vertex_room} +
                               indices.size() * 4 + 15) & ~uint64_t{15};
@@ -3747,7 +3811,27 @@ bool queue_draw(Queued kind, const SurfaceState& surface, const DrawState& state
     const uint32_t bytes = static_cast<uint32_t>(bytes64);
     uint8_t* record = reserve_queued(bytes);
     auto* draw = reinterpret_cast<QueuedDraw<Constants>*>(record + sizeof(QueuedHeader));
-    std::memcpy(&draw->constants, &constants, sizeof(constants));
+    uint32_t& queued_generation = g_queued_generation[kind == Queued::kProgram ? 1 : 0];
+    const bool same = transform_generation && transform_generation == queued_generation;
+    queued_generation = transform_generation;
+    if (same) {
+        copy_per_draw_parts(draw->constants, constants);
+        ++g_queue_waits.small_constants;
+    } else {
+        std::memcpy(&draw->constants, &constants, sizeof(constants));
+        ++g_queue_waits.whole_constants;
+    }
+    draw->same_transform = same ? 1 : 0;
+    if (g_check_constants) {
+        static Constants checked{};
+        Constants expected = checked;
+        copy_per_draw_parts(expected, constants);
+        if (same && std::memcmp(&expected, &constants, sizeof(constants)) != 0 && g_queue_waits.wrong_constants++ < 5) {
+            log_line("renderer: WRONG transform generation %u: a %s draw's constants changed with it the same",
+                     transform_generation, kind == Queued::kProgram ? "vertex program" : "fixed-function");
+        }
+        checked = constants;
+    }
     draw->surface = surface;
     draw->state = state;
     draw->key = key;
@@ -3763,21 +3847,24 @@ bool queue_draw(Queued kind, const SurfaceState& surface, const DrawState& state
 
 void draw_fixed_function_now(const SurfaceState& surface, const DrawState& state, const FixedFunctionConstants& constants,
                              const void* vertex_data, uint32_t vertex_bytes, const uint32_t* indices,
-                             uint32_t index_count) {
-    draw_vertex_data(surface, state, g_fixed_function_vertex_shader.Get(), g_fixed_function_constants.Get(), constants,
-                     g_fixed_function_uploaded, g_fixed_function_valid, vertex_data, vertex_bytes, indices, index_count);
+                             uint32_t index_count, bool same_transform = false) {
+    take_constants(g_fixed_function_shadow, constants, same_transform);
+    draw_vertex_data(surface, state, g_fixed_function_vertex_shader.Get(), g_fixed_function_constants.Get(),
+                     g_fixed_function_shadow, vertex_data, vertex_bytes, indices, index_count);
 }
 
 void draw_program_now(const SurfaceState& surface, const DrawState& state, uint64_t key, const ProgramConstants& constants,
-                      const void* vertex_data, uint32_t vertex_bytes, const uint32_t* indices, uint32_t index_count) {
+                      const void* vertex_data, uint32_t vertex_bytes, const uint32_t* indices, uint32_t index_count,
+                      bool same_transform = false) {
+    take_constants(g_program_shadow, constants, same_transform);
     ID3D11VertexShader* shader = nullptr;
     {
         std::lock_guard<std::mutex> lock(g_program_mutex);
         const auto found = g_program_shaders.find(key);
         if (found != g_program_shaders.end()) shader = found->second.shader.Get();
     }
-    draw_vertex_data(surface, state, shader, g_program_constants.Get(), constants, g_program_uploaded, g_program_valid,
-                     vertex_data, vertex_bytes, indices, index_count);
+    draw_vertex_data(surface, state, shader, g_program_constants.Get(), g_program_shadow, vertex_data, vertex_bytes,
+                     indices, index_count);
 }
 
 template <typename Constants>
@@ -3787,10 +3874,10 @@ void run_queued_draw(const QueuedHeader* header) {
     const auto* indices = reinterpret_cast<const uint32_t*>(data + ((draw->vertex_bytes + 3) & ~3u));
     if constexpr (std::is_same_v<Constants, ProgramConstants>) {
         draw_program_now(draw->surface, draw->state, draw->key, draw->constants, data, draw->vertex_bytes, indices,
-                         draw->index_count);
+                         draw->index_count, draw->same_transform != 0);
     } else {
         draw_fixed_function_now(draw->surface, draw->state, draw->constants, data, draw->vertex_bytes, indices,
-                                draw->index_count);
+                                draw->index_count, draw->same_transform != 0);
     }
 }
 
@@ -3935,9 +4022,11 @@ void renderer_clear(const SurfaceState& surface, uint32_t flags, uint32_t color,
 
 void renderer_draw_fixed_function(const SurfaceState& surface, const DrawState& state,
                                   const FixedFunctionConstants& constants, const void* vertex_data,
-                                  uint32_t vertex_bytes, const std::vector<uint32_t>& indices) {
+                                  uint32_t vertex_bytes, const std::vector<uint32_t>& indices,
+                                  uint32_t transform_generation) {
     if (indices.empty()) return;
-    if (g_queue_on && queue_draw(Queued::kFixedFunction, surface, state, 0, constants, vertex_data, vertex_bytes, indices)) {
+    if (g_queue_on && queue_draw(Queued::kFixedFunction, surface, state, 0, constants, vertex_data, vertex_bytes, indices,
+                                 transform_generation)) {
         return;
     }
     flush_queue();
@@ -3948,9 +4037,10 @@ void renderer_draw_fixed_function(const SurfaceState& surface, const DrawState& 
 
 void renderer_draw_program(const SurfaceState& surface, const DrawState& state, uint64_t key,
                            const ProgramConstants& constants, const void* vertex_data, uint32_t vertex_bytes,
-                           const std::vector<uint32_t>& indices) {
+                           const std::vector<uint32_t>& indices, uint32_t transform_generation) {
     if (indices.empty()) return;
-    if (g_queue_on && queue_draw(Queued::kProgram, surface, state, key, constants, vertex_data, vertex_bytes, indices)) {
+    if (g_queue_on && queue_draw(Queued::kProgram, surface, state, key, constants, vertex_data, vertex_bytes, indices,
+                                 transform_generation)) {
         return;
     }
     flush_queue();

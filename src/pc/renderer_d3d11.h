@@ -145,9 +145,13 @@ void renderer_replacement_folder(const char* name);
 bool renderer_load_picture(const std::filesystem::path& file, std::vector<uint8_t>& bgra, UINT& width, UINT& height);
 // The same draw with the fixed-function transform on the GPU: `vertex_data` holds the guest vertex bytes (4-byte
 // multiple) the shader decodes through constants.attribute_layout, `indices` the triangle list of vertex numbers.
+// `transform_generation`: a number the caller changes whenever the big blocks of the constants change (matrices, texgen,
+// lights; a vertex program's constant memory); 0 = not known. With the same number as the last draw of its kind, only the
+// small per-draw parts of the constants are queued (the attributes' layout and defaults, fog and the like).
 void renderer_draw_fixed_function(const SurfaceState& surface, const DrawState& state,
                                   const FixedFunctionConstants& constants, const void* vertex_data,
-                                  uint32_t vertex_bytes, const std::vector<uint32_t>& indices);
+                                  uint32_t vertex_bytes, const std::vector<uint32_t>& indices,
+                                  uint32_t transform_generation = 0);
 // A vertex program on the GPU: its constant memory, and the attributes as for the fixed function.
 struct alignas(16) ProgramConstants {
     float constants[192][4];
@@ -163,7 +167,7 @@ bool renderer_prepare_program(uint64_t key, const std::function<std::string()>& 
 // A draw whose vertices go through the prepared vertex program `key`; the rest as renderer_draw_fixed_function.
 void renderer_draw_program(const SurfaceState& surface, const DrawState& state, uint64_t key,
                            const ProgramConstants& constants, const void* vertex_data, uint32_t vertex_bytes,
-                           const std::vector<uint32_t>& indices);
+                           const std::vector<uint32_t>& indices, uint32_t transform_generation = 0);
 // A rectangle copy between two surfaces (NV09F image blit, SRCCOPY). Addresses are physical.
 struct BlitRequest {
     uint32_t source, destination;
