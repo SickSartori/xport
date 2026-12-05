@@ -32,6 +32,17 @@ int main() {
     CHECK(!release_link(downloads + "v0.3.5/", repository, "download/"));
     CHECK(!release_link(downloads, repository, "download/"));
 
+    // SHA256SUMS as tools/package.ps1 writes it (two spaces, no final newline), and as other tools do.
+    const std::string one(64, 'a'), two(64, 'b');
+    const std::string sums = one + "  someport-1.0.0-windows-portable.zip\n" + two + "  someport-1.0.0-windows-setup.exe";
+    CHECK(sums_lists(sums, "someport-1.0.0-windows-setup.exe", two));
+    CHECK(sums_lists(sums, "someport-1.0.0-windows-portable.zip", one));
+    CHECK(sums_lists(two + " *x.exe\r\n", "x.exe", two));
+    CHECK(!sums_lists(sums, "someport-1.0.0-windows-setup.exe", one));  // another file's hash
+    CHECK(!sums_lists(sums, "windows-setup.exe", two));                 // part of a name
+    CHECK(!sums_lists(sums, "someport-1.0.0-windows-setup.exe", ""));
+    CHECK(!sums_lists("", "x.exe", two) && !sums_lists(two + "x.exe", "x.exe", two));
+
     // A release's notes as GitHub's answer holds them, and the points the launcher shows.
     const std::string answer =
         R"({"tag_name":"v0.3.7","body":"## 0.3.7\r\n\r\n### New\r\n\r\n- **Your own music** on the radio (#17). More here.\r\n)"

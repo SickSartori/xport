@@ -40,6 +40,24 @@ inline bool release_link(const std::string& url, const char* repository, const c
     return true;
 }
 
+// Whether a release's SHA256SUMS lists this hash under this name: a line "<64 hex digits><spaces><name>", the name
+// whole, with or without the "*" of binary mode.
+inline bool sums_lists(const std::string& sums, const std::string& name, const std::string& sha256) {
+    if (sha256.size() != 64 || name.empty()) return false;
+    for (size_t start = 0; start < sums.size();) {
+        size_t end = sums.find('\n', start);
+        if (end == std::string::npos) end = sums.size();
+        std::string line = sums.substr(start, end - start);
+        start = end + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.size() <= 65 || line.compare(0, 64, sha256) != 0 || line[64] != ' ') continue;
+        size_t at = line.find_first_not_of(' ', 64);
+        if (at != std::string::npos && line[at] == '*') ++at;
+        if (at != std::string::npos && line.compare(at, std::string::npos, name) == 0) return true;
+    }
+    return false;
+}
+
 // The text of a JSON string value (the first `"key":"..."`, as GitHub writes it), its escapes undone: \n, \", \\, \/,
 // \t and \uXXXX (UTF-8; a surrogate pair as one character). Empty when the key is missing.
 inline std::string json_text(const std::string& json, const char* key) {

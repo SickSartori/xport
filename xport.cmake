@@ -47,6 +47,7 @@ set(XPORT_RUNTIME_SOURCES
     ${XPORT_DIR}/src/pc/profile.cpp
     ${XPORT_DIR}/src/pc/renderer_d3d11.cpp
     ${XPORT_DIR}/src/pc/texture_upscale.cpp
+    ${XPORT_DIR}/src/pc/update_install.cpp
     ${XPORT_DIR}/src/pc/upscale_bridge.cpp
     ${XPORT_DIR}/src/pc/xbox_thread.cpp
 )
@@ -80,6 +81,7 @@ function(xport_add_tests name name_upper env_prefix)
     xport_test(test_texture_pages)
     xport_test(test_textures ${XPORT_DIR}/src/pc/nv2a_texture.cpp ${XPORT_DIR}/src/pc/texture_upscale.cpp)
     xport_test(test_update_check)
+    xport_test(test_update_install ${XPORT_DIR}/src/pc/update_install.cpp)
     xport_test(test_data_folder ${XPORT_DIR}/src/pc/paths.cpp)
     xport_test(test_crash_report ${XPORT_DIR}/src/pc/crash_report.cpp ${XPORT_DIR}/src/pc/log.cpp)
     xport_test(test_camera_motion)
