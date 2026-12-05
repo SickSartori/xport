@@ -3361,12 +3361,13 @@ void bind_draw_state(const SurfaceState& surface, const DrawState& state, const 
         g_context->RSSetViewports(1, &viewport);
         bound.viewport = viewport;
     }
-    const auto clip_x0 = static_cast<uint32_t>(std::lround(hud.apply(static_cast<float>(surface.clip_x))));
-    const auto clip_x1 =
-        static_cast<uint32_t>(std::lround(hud.apply(static_cast<float>(surface.clip_x + surface.clip_width))));
-    const auto clip_y0 = static_cast<uint32_t>(std::lround(hud.apply_y(static_cast<float>(surface.clip_y))));
-    const auto clip_y1 =
-        static_cast<uint32_t>(std::lround(hud.apply_y(static_cast<float>(surface.clip_y + surface.clip_height))));
+    // Narrowed with the draw. Not below 0: a piece stretched from the right side maps the left edge off the target,
+    // and a negative number cast to unsigned left an empty scissor (the draw disappeared).
+    const auto edge = [](float x) { return static_cast<uint32_t>(std::lround(std::max(0.0f, x))); };
+    const uint32_t clip_x0 = edge(hud.apply(static_cast<float>(surface.clip_x)));
+    const uint32_t clip_x1 = edge(hud.apply(static_cast<float>(surface.clip_x + surface.clip_width)));
+    const uint32_t clip_y0 = edge(hud.apply_y(static_cast<float>(surface.clip_y)));
+    const uint32_t clip_y1 = edge(hud.apply_y(static_cast<float>(surface.clip_y + surface.clip_height)));
     const D3D11_RECT scissor{scaled(clip_x0), scaled(clip_y0), scaled(clip_x1), scaled(clip_y1)};
     if (!bound.valid || std::memcmp(&scissor, &bound.scissor, sizeof(scissor)) != 0) {
         g_context->RSSetScissorRects(1, &scissor);
