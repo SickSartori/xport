@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace xport::pc {
 namespace {
@@ -17,8 +18,18 @@ Pixel operator+(Pixel x, Pixel y) { return {x.r + y.r, x.g + y.g, x.b + y.b, x.a
 Pixel operator-(Pixel x, Pixel y) { return {x.r - y.r, x.g - y.g, x.b - y.b, x.a - y.a}; }
 Pixel operator*(Pixel x, float k) { return {x.r * k, x.g * k, x.b * k, x.a * k}; }
 
+// |v| by clearing the sign bit: the same value as std::fabs, without a call to the library for each (the enlarging
+// made over a hundred million of them a second).
+float absolute(float v) {
+    uint32_t bits;
+    std::memcpy(&bits, &v, sizeof bits);
+    bits &= 0x7FFFFFFFu;
+    std::memcpy(&v, &bits, sizeof bits);
+    return v;
+}
+
 float difference(Pixel x, Pixel y) {
-    return std::fabs(x.r - y.r) + std::fabs(x.g - y.g) + std::fabs(x.b - y.b) + std::fabs(x.a - y.a);
+    return absolute(x.r - y.r) + absolute(x.g - y.g) + absolute(x.b - y.b) + absolute(x.a - y.a);
 }
 
 struct Image {
@@ -120,7 +131,7 @@ void soften_block_borders(Image& image) {
     constexpr float kStep = 0.08f;
     const auto soften = [&](Pixel& p, Pixel& q) {
         const Pixel d = q - p;
-        if (std::max({std::fabs(d.r), std::fabs(d.g), std::fabs(d.b), std::fabs(d.a)}) >= kStep) return;
+        if (std::max(std::max(absolute(d.r), absolute(d.g)), std::max(absolute(d.b), absolute(d.a))) >= kStep) return;
         p = p + d * 0.25f;
         q = q - d * 0.25f;
     };
@@ -149,10 +160,46 @@ Pixel choose(Pixel along_a, float change_along_a, Pixel along_b, float change_al
         v = (along_a * wa + along_b * wb) * (1 / (wa + wb));
     }
     const auto keep = [](float value, float a, float b, float c, float d) {
-        return std::clamp(value, std::min({a, b, c, d}), std::max({a, b, c, d}));
+        return std::clamp(value, std::min(std::min(a, b), std::min(c, d)), std::max(std::max(a, b), std::max(c, d)));
     };
     return {keep(v.r, n0.r, n1.r, n2.r, n3.r), keep(v.g, n0.g, n1.g, n2.g, n3.g), keep(v.b, n0.b, n1.b, n2.b, n3.b),
             keep(v.a, n0.a, n1.a, n2.a, n3.a)};
+}
+
+// A plane with a border of kPad around it, so that the neighbours of a texel at the edge are read without a test.
+constexpr int kPad = 3;
+template <typename T>
+struct Plane {
+    int w = 0, h = 0, stride = 0;
+    std::vector<T> v;
+    void make(int width, int height) {
+        w = width, h = height, stride = width + 2 * kPad;
+        v.assign(static_cast<size_t>(stride) * (height + 2 * kPad), T());
+    }
+    T& operator()(int x, int y) { return v[static_cast<size_t>(y + kPad) * stride + x + kPad]; }
+    const T& operator()(int x, int y) const { return v[static_cast<size_t>(y + kPad) * stride + x + kPad]; }
+};
+
+// The differences between neighbours of `plane`, each once (the sums below read them over and over): across (x, y)
+// to (x + 1, y), down (x, y) to (x, y + 1), and along the two diagonals from (x, y) and from (x + 1, y).
+struct Differences {
+    Plane<float> across, down, back, forward;
+};
+Differences differences(const Plane<Pixel>& p, bool diagonals) {
+    Differences d;
+    d.across.make(p.w, p.h), d.down.make(p.w, p.h);
+    if (diagonals) d.back.make(p.w, p.h), d.forward.make(p.w, p.h);
+    for (int y = -kPad; y < p.h + kPad - 1; ++y) {
+        for (int x = -kPad; x < p.w + kPad - 1; ++x) {
+            d.across(x, y) = difference(p(x, y), p(x + 1, y));
+            d.down(x, y) = difference(p(x, y), p(x, y + 1));
+            if (diagonals) {
+                d.back(x, y) = difference(p(x, y), p(x + 1, y + 1));
+                d.forward(x, y) = difference(p(x + 1, y), p(x, y + 1));
+            }
+        }
+    }
+    return d;
 }
 
 Image twice(const Image& in) {
@@ -160,7 +207,13 @@ Image twice(const Image& in) {
     Image out;
     out.width = w * 2, out.height = h * 2, out.tiled = in.tiled;
     out.pixels.resize(static_cast<size_t>(out.width) * out.height);
-    const auto P = [&](int x, int y) { return in.get(x, y); };
+    // The texels with their surroundings (the repeat or the edge's own, as Image::get gives), and the differences.
+    Plane<Pixel> P;
+    P.make(w, h);
+    for (int y = -kPad; y < h + kPad; ++y) {
+        for (int x = -kPad; x < w + kPad; ++x) P(x, y) = in.get(x, y);
+    }
+    const Differences dp = differences(P, true);
     for (int y = 0; y < h; ++y) {
         for (int x = 0; x < w; ++x) out.at(2 * x, 2 * y) = P(x, y);
     }
@@ -170,8 +223,8 @@ Image twice(const Image& in) {
             float back = 0, forward = 0;  // change along "\" and along "/"
             for (int j = y - 1; j <= y + 1; ++j) {
                 for (int i = x - 1; i <= x + 1; ++i) {
-                    back += difference(P(i, j), P(i + 1, j + 1));
-                    forward += difference(P(i + 1, j), P(i, j + 1));
+                    back += dp.back(i, j);
+                    forward += dp.forward(i, j);
                 }
             }
             out.at(2 * x + 1, 2 * y + 1) =
@@ -180,36 +233,35 @@ Image twice(const Image& in) {
                        P(x + 1, y), P(x, y + 1), P(x + 1, y + 1));
         }
     }
-    const auto D = [&](int x, int y) {  // the centre to the lower right of texel (x, y)
-        if (in.tiled) {
-            x = ((x % w) + w) % w, y = ((y % h) + h) % h;
-        } else {
-            x = std::clamp(x, 0, w - 1), y = std::clamp(y, 0, h - 1);
+    // The centre to the lower right of texel (x, y), with its surroundings and the differences.
+    Plane<Pixel> D;
+    D.make(w, h);
+    for (int y = -kPad; y < h + kPad; ++y) {
+        for (int x = -kPad; x < w + kPad; ++x) {
+            int cx = x, cy = y;
+            if (in.tiled) {
+                cx = ((cx % w) + w) % w, cy = ((cy % h) + h) % h;
+            } else {
+                cx = std::clamp(cx, 0, w - 1), cy = std::clamp(cy, 0, h - 1);
+            }
+            D(x, y) = out.at(2 * cx + 1, 2 * cy + 1);
         }
-        return out.at(2 * x + 1, 2 * y + 1);
-    };
+    }
+    const Differences dd = differences(D, false);
     // The points between two texels across, and between two down: across or down, with the centres beside them.
     for (int y = 0; y < h; ++y) {
         for (int x = 0; x < w; ++x) {
-            float across = difference(P(x - 1, y), P(x, y)) + difference(P(x, y), P(x + 1, y)) +
-                           difference(P(x + 1, y), P(x + 2, y)) + difference(D(x - 1, y - 1), D(x, y - 1)) +
-                           difference(D(x, y - 1), D(x + 1, y - 1)) + difference(D(x - 1, y), D(x, y)) +
-                           difference(D(x, y), D(x + 1, y));
-            float down = difference(D(x, y - 2), D(x, y - 1)) + difference(D(x, y - 1), D(x, y)) +
-                         difference(D(x, y), D(x, y + 1)) + difference(P(x, y - 1), P(x, y)) +
-                         difference(P(x, y), P(x, y + 1)) + difference(P(x + 1, y - 1), P(x + 1, y)) +
-                         difference(P(x + 1, y), P(x + 1, y + 1));
+            float across = dp.across(x - 1, y) + dp.across(x, y) + dp.across(x + 1, y) + dd.across(x - 1, y - 1) +
+                           dd.across(x, y - 1) + dd.across(x - 1, y) + dd.across(x, y);
+            float down = dd.down(x, y - 2) + dd.down(x, y - 1) + dd.down(x, y) + dp.down(x, y - 1) + dp.down(x, y) +
+                         dp.down(x + 1, y - 1) + dp.down(x + 1, y);
             out.at(2 * x + 1, 2 * y) = choose(cubic(P(x - 1, y), P(x, y), P(x + 1, y), P(x + 2, y)), across,
                                               cubic(D(x, y - 2), D(x, y - 1), D(x, y), D(x, y + 1)), down, P(x, y),
                                               P(x + 1, y), D(x, y - 1), D(x, y));
-            down = difference(P(x, y - 1), P(x, y)) + difference(P(x, y), P(x, y + 1)) +
-                   difference(P(x, y + 1), P(x, y + 2)) + difference(D(x - 1, y - 1), D(x - 1, y)) +
-                   difference(D(x - 1, y), D(x - 1, y + 1)) + difference(D(x, y - 1), D(x, y)) +
-                   difference(D(x, y), D(x, y + 1));
-            across = difference(D(x - 2, y), D(x - 1, y)) + difference(D(x - 1, y), D(x, y)) +
-                     difference(D(x, y), D(x + 1, y)) + difference(P(x - 1, y), P(x, y)) +
-                     difference(P(x, y), P(x + 1, y)) + difference(P(x - 1, y + 1), P(x, y + 1)) +
-                     difference(P(x, y + 1), P(x + 1, y + 1));
+            down = dp.down(x, y - 1) + dp.down(x, y) + dp.down(x, y + 1) + dd.down(x - 1, y - 1) + dd.down(x - 1, y) +
+                   dd.down(x, y - 1) + dd.down(x, y);
+            across = dd.across(x - 2, y) + dd.across(x - 1, y) + dd.across(x, y) + dp.across(x - 1, y) +
+                     dp.across(x, y) + dp.across(x - 1, y + 1) + dp.across(x, y + 1);
             out.at(2 * x, 2 * y + 1) = choose(cubic(P(x, y - 1), P(x, y), P(x, y + 1), P(x, y + 2)), down,
                                               cubic(D(x - 2, y), D(x - 1, y), D(x, y), D(x + 1, y)), across, P(x, y),
                                               P(x, y + 1), D(x - 1, y), D(x, y));
