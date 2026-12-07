@@ -18,6 +18,10 @@ void nic_map_registers();
 // An access to the registers' page; false when the address is not the controller's.
 bool nic_handle_access_violation(CONTEXT* context, uint32_t address);
 
+// The "physical address" MmGetPhysicalAddress gives for memory that is not the Xbox's RAM (the game's heap), while System
+// Link is on: something nic.cpp can read or write in place. 0 when it cannot give one.
+uint32_t nic_host_address(uint32_t host_address);
+
 // What PhyGetLinkState returns: 0 without System Link, else "linked, 100 Mbit, full duplex" (0x0B).
 uint32_t nic_link_state();
 

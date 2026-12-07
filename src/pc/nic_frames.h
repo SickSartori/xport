@@ -111,6 +111,56 @@ inline bool accepts(const uint8_t* frame, size_t size, const uint8_t own[6]) {
     return destination_is_broadcast(frame) || std::memcmp(frame, own, 6) == 0;
 }
 
+// --- the game's heap, for the controller ---
+
+// A buffer the game keeps in its heap has no physical address, and the descriptor holds 32 bits, the same as a pointer
+// (and the process is large-address-aware: a pointer may use bit 31 too). So MmGetPhysicalAddress hands out a cookie
+// instead: bit 31, the number of a 1 MB window of the host's memory and the offset in it. The windows are numbered as
+// they are met (2048 of them, 2 GB of heap), and a window keeps its number for the life of the process.
+class HostWindows {
+public:
+    static constexpr uint32_t kTag = 0x80000000;
+    static constexpr uint32_t kOffsetBits = 20;
+    static constexpr uint32_t kOffsetMask = (1u << kOffsetBits) - 1;
+    static constexpr uint32_t kSlots = 1u << (31 - kOffsetBits);
+
+    // The cookie for a host address; 0 when all the windows are taken.
+    uint32_t encode(uint32_t host) {
+        const uint32_t base = host & ~kOffsetMask;
+        uint32_t slot = last_ < count_ && bases_[last_] == base ? last_ : count_;
+        for (uint32_t i = 0; slot == count_ && i < count_; ++i)
+            if (bases_[i] == base) slot = i;
+        if (slot == count_) {
+            if (count_ == kSlots) return 0;
+            bases_[count_++] = base;
+        }
+        last_ = slot;
+        return kTag | (slot << kOffsetBits) | (host & kOffsetMask);
+    }
+
+    // The host address of a cookie; false for anything that is not one handed out.
+    bool decode(uint32_t cookie, uint32_t& host) const {
+        if (!(cookie & kTag)) return false;
+        const uint32_t slot = (cookie & ~kTag) >> kOffsetBits;
+        if (slot >= count_) return false;
+        host = bases_[slot] + (cookie & kOffsetMask);
+        return true;
+    }
+
+private:
+    uint32_t bases_[kSlots];
+    uint32_t count_ = 0;
+    uint32_t last_ = 0;
+};
+
+// --- who may send frames in ---
+
+// An IPv4 address (host order) of this PC or its own network: loopback, link-local, or a private range. System Link on
+// the LAN takes no frame from anywhere else.
+inline bool is_local_address(uint32_t a) {
+    return (a >> 24) == 127 || (a >> 24) == 10 || (a >> 16) == 0xC0A8 || (a >> 20) == 0xAC1 || (a >> 16) == 0xA9FE;
+}
+
 // --- the tunnel's remote address ---
 
 // "a.b.c.d:port": an IPv4 address in dotted decimal and a port from 1 to 65535, in host order. No names: a tunnel is

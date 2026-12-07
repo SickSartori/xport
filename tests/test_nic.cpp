@@ -165,6 +165,43 @@ void test_describe() {
     CHECK(describe(frame.data(), 5) == "short frame");
 }
 
+void test_host_windows() {
+    static HostWindows windows;  // 8 KB: not on the stack
+    uint32_t host = 0;
+    const uint32_t a = windows.encode(0x16F64DAE);
+    CHECK(a != 0 && (a & HostWindows::kTag));
+    CHECK(windows.decode(a, host) && host == 0x16F64DAE);
+    // The same 1 MB window keeps its number; the offset is the address's.
+    const uint32_t b = windows.encode(0x16F00010);
+    CHECK((a & ~HostWindows::kOffsetMask) == (b & ~HostWindows::kOffsetMask));
+    CHECK(windows.decode(b, host) && host == 0x16F00010);
+    // Another window, and an address that itself has bit 31 (the process is large-address-aware): no mix-up.
+    const uint32_t c = windows.encode(0xA1234567);
+    CHECK((c & ~HostWindows::kOffsetMask) != (a & ~HostWindows::kOffsetMask));
+    CHECK(windows.decode(c, host) && host == 0xA1234567);
+    CHECK(windows.decode(a, host) && host == 0x16F64DAE);
+    // A frame that crosses the window's end is still the next addresses of the host's memory.
+    const uint32_t d = windows.encode(0x16FFFFF0);
+    CHECK(windows.decode(d, host) && host == 0x16FFFFF0 && host + 0x20 == 0x17000010);
+    // What was not handed out is no cookie: a physical address, a cookie of a window never met.
+    CHECK(!windows.decode(0x01234567, host));
+    CHECK(!windows.decode(HostWindows::kTag | (2000u << HostWindows::kOffsetBits), host));
+    // All the windows taken: a new one gets nothing, the old ones still work.
+    for (uint32_t i = 0; i < HostWindows::kSlots + 2; ++i) windows.encode(i << HostWindows::kOffsetBits);
+    CHECK(windows.encode(0xFFF00000) == 0);
+    CHECK(windows.decode(a, host) && host == 0x16F64DAE);
+}
+
+void test_local_address() {
+    CHECK(is_local_address(0x7F000001));  // 127.0.0.1
+    CHECK(is_local_address(0x0A000001));  // 10.0.0.1
+    CHECK(is_local_address(0xC0A80114));  // 192.168.1.20
+    CHECK(is_local_address(0xAC100001) && is_local_address(0xAC1FFFFF));  // 172.16.0.0 to 172.31.255.255
+    CHECK(!is_local_address(0xAC200000) && !is_local_address(0xAC0FFFFF));
+    CHECK(is_local_address(0xA9FE0001));  // 169.254.0.1
+    CHECK(!is_local_address(0x08080808) && !is_local_address(0xC0A70001) && !is_local_address(0x0B000001));
+}
+
 }  // namespace
 
 int main() {
@@ -177,5 +214,7 @@ int main() {
     test_tx_refused_frames();
     test_rx();
     test_describe();
+    test_host_windows();
+    test_local_address();
     return test_result();
 }

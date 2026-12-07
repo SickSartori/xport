@@ -67,6 +67,7 @@ long g_access_trace_left = 0, g_frame_log_left = 0;
 thread_local DWORD g_eip;  // the faulting instruction, for the log
 
 SOCKET g_socket = INVALID_SOCKET;
+bool g_tunnel = false;  // frames go to one remote address (and come only from it), not to the LAN
 sockaddr_in g_destination{};
 std::once_flag g_started;
 std::chrono::steady_clock::time_point g_start_time;
@@ -90,12 +91,20 @@ void log_frame(const char* direction, const uint8_t* frame, size_t size) {
 
 // The memory a descriptor points at. RAM at its physical address (the driver's rings and receive buffers are contiguous
 // memory, and so is what the game sends from there). Memory the game keeps in its heap has no physical address here:
-// MmGetPhysicalAddress gives it as the virtual address with bit 31 set while System Link is on (kernel_memory.cpp), and
-// it is read or written where it is, if it is committed and the access is allowed.
+// MmGetPhysicalAddress gives a cookie for it while System Link is on (kernel_memory.cpp, nic_frames.h), and it is read or
+// written where it is, if it is committed and the access is allowed.
+std::mutex g_windows_lock;
+nic::HostWindows g_windows;
+
 uint8_t* translate(void* for_write, uint32_t address, size_t length) {
     if (address < kPhysicalMemorySize) return length <= kPhysicalMemorySize - address ? physical_pointer(address) : nullptr;
-    if (!(address & 0x80000000) || !length) return nullptr;
-    const uintptr_t start = address & 0x7FFFFFFF;
+    uint32_t host;
+    {
+        std::lock_guard<std::mutex> lock(g_windows_lock);
+        if (!length || !g_windows.decode(address, host)) return nullptr;
+    }
+    const uintptr_t start = host;
+    if (start + length < start) return nullptr;
     const DWORD allowed = for_write ? (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
                                     : (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
                                        PAGE_EXECUTE_WRITECOPY);
@@ -168,12 +177,18 @@ void receive_thread() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     uint8_t datagram[2048];
     for (;;) {
-        const int size = recvfrom(g_socket, reinterpret_cast<char*>(datagram), sizeof(datagram), 0, nullptr, nullptr);
+        sockaddr_in from{};
+        int from_length = sizeof(from);
+        const int size = recvfrom(g_socket, reinterpret_cast<char*>(datagram), sizeof(datagram), 0, reinterpret_cast<sockaddr*>(&from), &from_length);
         if (size == SOCKET_ERROR) {
             if (WSAGetLastError() == WSAENOTSOCK) return;
             Sleep(20);  // an error on the socket: not a loop at full speed
             continue;
         }
+        // Tunnelled: only the tunnel program's address may send frames in (its port may differ). On the LAN: only addresses of
+        // this PC's own network. A frame is trusted as a cable's is; nothing from the Internet at large reaches the game's stack.
+        const uint32_t sender = ntohl(from.sin_addr.s_addr);
+        if (g_tunnel ? sender != ntohl(g_destination.sin_addr.s_addr) : !nic::is_local_address(sender)) continue;
         deliver(datagram, static_cast<size_t>(size));
     }
 }
@@ -227,6 +242,7 @@ bool open_transport() {
             log_line("nic: system_link_remote '%s' is not an address like 127.0.0.1:34523; using %s", remote.c_str(), kDefaultRemote);
             nic::parse_endpoint(kDefaultRemote, address, port);
         }
+        g_tunnel = true;
         g_destination.sin_family = AF_INET;
         g_destination.sin_port = htons(port);
         g_destination.sin_addr.s_addr = htonl(address);
@@ -371,5 +387,10 @@ bool nic_handle_access_violation(CONTEXT* context, uint32_t address) {
 }
 
 uint32_t nic_link_state() { return g_active ? 0x0B : 0; }
+
+uint32_t nic_host_address(uint32_t host_address) {
+    std::lock_guard<std::mutex> lock(g_windows_lock);
+    return g_windows.encode(host_address);
+}
 
 }  // namespace xport::pc
