@@ -663,12 +663,26 @@ struct Statistics {
     uint64_t shader_waits = 0;  // draws left out while their combiner shader compiles (pixel_shader)
 } g_stats;
 ULONGLONG g_stats_since = 0;
+struct ThreadTicks {
+    uint64_t vertices = 0, hash = 0, upload = 0, draws = 0, handing = 0;
+} g_thread_ticks;  // renderer_thread_times: like g_stats, but never reset
+
 
 uint64_t ticks() {
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     return static_cast<uint64_t>(now.QuadPart);
 }
+
+// The time a draw takes to hand over (queued, or drawn here), for renderer_thread_times: with <GAME>_PROFILE_BIND
+// only, two clock reads a draw on the thread being measured.
+struct HandingTimer {
+    static inline const bool on = GetEnvironmentVariableA(XPORT_ENV("PROFILE_BIND"), nullptr, 0) != 0;
+    uint64_t start = on ? ticks() : 0;
+    ~HandingTimer() {
+        if (on) g_thread_ticks.handing += ticks() - start;
+    }
+};
 
 double milliseconds(uint64_t t) {
     static const double frequency = [] {
@@ -1728,6 +1742,7 @@ ID3D11ShaderResourceView* find_texture_view(const TextureStage& stage, bool flat
                                              [](uint32_t address) { return physical_write_generation(address, 1); }, hash_piece) ^
                           (palette ? hash_piece(physical_pointer(palette), 1024) : 0);
     g_stats.hash_ticks += ticks() - hash_start;
+    g_thread_ticks.hash += ticks() - hash_start;
     cached.checked_generation = g_write_generation;
     if (cached.srv && cached.content_hash == hash) return cached.srv.Get();
     static const bool found_once = [] {
@@ -1761,6 +1776,7 @@ ID3D11ShaderResourceView* find_texture_view(const TextureStage& stage, bool flat
         uint64_t start;
         ~Account() {
             g_stats.upload_ticks += ticks() - start;
+            g_thread_ticks.upload += ticks() - start;
             ++g_stats.uploads;
         }
     } account{upload_start};
@@ -3243,6 +3259,7 @@ bool prepare_draw(const SurfaceState& surface, const DrawState& state, PreparedD
     // Culling both faces draws nothing.
     if (state.cull_enable && state.cull_face == 0x408) return false;
     ++g_stats.draws;
+    ++g_thread_ticks.draws;
     ++g_total_draws;
     Target* target = get_target(surface.color_address, surface.width, surface.height);
     if (!target) return false;
@@ -4026,6 +4043,7 @@ void renderer_draw_fixed_function(const SurfaceState& surface, const DrawState& 
                                   uint32_t vertex_bytes, const std::vector<uint32_t>& indices,
                                   uint32_t transform_generation) {
     if (indices.empty()) return;
+    const HandingTimer timer;
     if (g_queue_on && queue_draw(Queued::kFixedFunction, surface, state, 0, constants, vertex_data, vertex_bytes, indices,
                                  transform_generation)) {
         return;
@@ -4040,6 +4058,7 @@ void renderer_draw_program(const SurfaceState& surface, const DrawState& state, 
                            const ProgramConstants& constants, const void* vertex_data, uint32_t vertex_bytes,
                            const std::vector<uint32_t>& indices, uint32_t transform_generation) {
     if (indices.empty()) return;
+    const HandingTimer timer;
     if (g_queue_on && queue_draw(Queued::kProgram, surface, state, key, constants, vertex_data, vertex_bytes, indices,
                                  transform_generation)) {
         return;
@@ -4102,6 +4121,7 @@ bool renderer_prepare_program(uint64_t key, const std::function<std::string()>& 
 
 void renderer_draw(const SurfaceState& surface, const DrawState& state, const std::vector<RenderVertex>& triangles) {
     if (triangles.empty()) return;
+    const HandingTimer timer;
     flush_queue();  // a draw with its vertices worked out on the CPU: rare, done here in its turn
     const uint64_t draw_start = ticks();
     struct Account {
@@ -4203,8 +4223,14 @@ bool renderer_probe(uint32_t address, uint32_t x, uint32_t y, uint8_t bgra[4]) {
     return true;
 }
 
+RendererThreadTimes renderer_thread_times() {
+    return {milliseconds(g_thread_ticks.vertices), milliseconds(g_thread_ticks.hash), milliseconds(g_thread_ticks.upload),
+            milliseconds(g_thread_ticks.handing), g_thread_ticks.draws};
+}
+
 void renderer_note_vertex_work(uint64_t elapsed, uint32_t vertices) {
     g_stats.vertex_ticks += elapsed;
+    g_thread_ticks.vertices += elapsed;
     g_stats.vertices += vertices;
 }
 

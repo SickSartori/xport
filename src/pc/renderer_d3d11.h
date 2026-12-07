@@ -113,6 +113,14 @@ bool renderer_probe(uint32_t address, uint32_t x, uint32_t y, uint8_t bgra[4]);
 void renderer_dump_target(uint32_t address, const char* prefix);
 // Time spent producing vertices (vertex program / fixed function), for the statistics logged every 10 s.
 void renderer_note_vertex_work(uint64_t ticks, uint32_t vertices);
+// Running totals of the renderer's work, never reset (a frame's share is a difference): on the GPU thread making
+// vertices and handing draws over (queued, or drawn there), and draws; hashing, decoding and uploading textures (ms),
+// on the render thread when it is on.
+struct RendererThreadTimes {
+    double vertices_ms = 0, hash_ms = 0, upload_ms = 0, handing_ms = 0;
+    uint64_t draws = 0;
+};
+RendererThreadTimes renderer_thread_times();
 void renderer_clear(const SurfaceState& surface, uint32_t flags, uint32_t color, uint32_t depth_stencil, int x0, int y0,
                     int x1, int y1);
 void renderer_draw(const SurfaceState& surface, const DrawState& state, const std::vector<RenderVertex>& triangles);
