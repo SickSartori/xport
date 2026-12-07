@@ -121,6 +121,7 @@ struct Voice {
     // Gains used at the end of the previous chunk: volume changes ramp from them instead of jumping (a jump every
     // 10 ms is an audible click when the game moves volumes continuously, as it does for engines).
     float last_gains[2][2] = {};
+    float last_reverb_sends[2] = {};  // the same for each channel's send to the I3DL2 reverb (mix bin 10)
     bool has_last_gains = false;
 
     VoiceFilter filter;
