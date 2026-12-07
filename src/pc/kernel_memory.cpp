@@ -11,6 +11,7 @@
 
 #include "pc/kernel_internal.h"
 #include "pc/log.h"
+#include "pc/nic.h"
 #include "pc/physical_memory.h"
 
 namespace xport::pc {
@@ -196,6 +197,9 @@ void __stdcall MmSetAddressProtect(uint32_t base_address, uint32_t number_of_byt
 
 uint32_t __stdcall MmGetPhysicalAddress(uint32_t base_address) {
     if (is_physical_window(base_address)) return base_address - kPhysicalMapBase;
+    // System Link's controller reads the packets the game keeps in its heap where they are (nic.cpp): it takes the
+    // virtual address, marked with bit 31 so that it is not taken for a physical one. Off, the answer is what it was.
+    if (nic_link_state()) return base_address | 0x80000000;
     log_line("MmGetPhysicalAddress(%08X): not Xbox physical memory, the GPU cannot see it", base_address);
     return base_address;
 }

@@ -38,6 +38,7 @@ set(XPORT_RUNTIME_SOURCES
     ${XPORT_DIR}/src/pc/launcher_music.cpp
     ${XPORT_DIR}/src/pc/log.cpp
     ${XPORT_DIR}/src/pc/mmio.cpp
+    ${XPORT_DIR}/src/pc/nic.cpp
     ${XPORT_DIR}/src/pc/nv2a_combiner.cpp
     ${XPORT_DIR}/src/pc/nv2a_texture.cpp
     ${XPORT_DIR}/src/pc/nv2a_vsh.cpp
@@ -84,6 +85,7 @@ function(xport_add_tests name name_upper env_prefix)
     xport_test(test_update_install ${XPORT_DIR}/src/pc/update_install.cpp)
     xport_test(test_data_folder ${XPORT_DIR}/src/pc/paths.cpp)
     xport_test(test_crash_report ${XPORT_DIR}/src/pc/crash_report.cpp ${XPORT_DIR}/src/pc/log.cpp)
+    xport_test(test_nic)
     xport_test(test_camera_motion)
     target_link_libraries(test_camera_motion PRIVATE d3dcompiler)
     # The 64-bit helper is built apart (tools/upscale64); without it the test is skipped.

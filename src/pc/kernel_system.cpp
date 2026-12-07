@@ -15,6 +15,7 @@
 #include "pc/game_pause.h"
 #include "pc/kernel_internal.h"
 #include "pc/log.h"
+#include "pc/nic.h"
 #include "pc/nv2a.h"
 #include "pc/paths.h"
 #include "pc/settings.h"
@@ -284,10 +285,10 @@ NTSTATUS __stdcall XeUnloadSection(XbeSectionHeader* section) {
     return kStatusSuccess;
 }
 
-// --- network PHY: no link, the port is offline ---
+// --- network PHY: no link unless System Link is on (nic.h) ---
 
 NTSTATUS __stdcall PhyInitialize(uint8_t, void*) { return kStatusSuccess; }
-uint32_t __stdcall PhyGetLinkState(uint8_t) { return 0; }
+uint32_t __stdcall PhyGetLinkState(uint8_t) { return nic_link_state(); }
 
 void register_ntdll(uint32_t ordinal, const char* name) {
     static const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
