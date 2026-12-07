@@ -3764,8 +3764,12 @@ void (*g_publish_progress)(uint32_t) = nullptr;
 uint32_t g_progress = 0;
 bool g_has_progress = false;
 
-void wait_for_change(std::atomic<uint32_t>& value, uint32_t seen, std::atomic<bool>& waiting) {
-    for (int spin = 0; spin < 4000; ++spin) {  // the other thread is nearly always about to move it
+// Draws and clears queued while the render thread sleeps wake it only once this much waits (or at the next mark, call
+// or flush): a wake is a system call on the GPU thread, which is the one the frame waits for.
+constexpr uint32_t kWakeBytes = 16u << 10;
+
+void wait_for_change(std::atomic<uint32_t>& value, uint32_t seen, std::atomic<bool>& waiting, int spins = 4000) {
+    for (int spin = 0; spin < spins; ++spin) {  // the other thread is often about to move it
         if (value.load(std::memory_order_acquire) != seen) return;
         _mm_pause();
     }
@@ -3799,8 +3803,13 @@ uint8_t* reserve_queued(uint32_t bytes) {
 void commit_queued(uint8_t* record, uint32_t bytes, Queued kind) {
     *reinterpret_cast<QueuedHeader*>(record) = {bytes, kind, g_progress, g_has_progress ? 1u : 0u};
     g_has_progress = false;
-    g_queue_head.store(g_queue_head.load(std::memory_order_relaxed) + bytes, std::memory_order_release);
-    if (g_render_waiting.load()) WakeByAddressSingle(&g_queue_head);
+    const uint32_t head = g_queue_head.load(std::memory_order_relaxed) + bytes;
+    g_queue_head.store(head, std::memory_order_release);
+    if (g_render_waiting.load() &&
+        (kind == Queued::kMark || kind == Queued::kCall ||
+         head - g_queue_tail.load(std::memory_order_relaxed) >= kWakeBytes)) {
+        WakeByAddressSingle(&g_queue_head);
+    }
 }
 
 void note_queued_draw(const SurfaceState& surface, const DrawState& state) {
@@ -3918,7 +3927,8 @@ void render_thread() {
         const uint32_t tail = g_queue_tail.load(std::memory_order_relaxed);
         if (g_queue_head.load(std::memory_order_acquire) == tail) {
             ProfileScope scope(ProfileTime::idle);
-            wait_for_change(g_queue_head, tail, g_render_waiting);
+            // Nothing to draw: a short spin (the GPU thread may be mid-frame), then asleep until woken.
+            wait_for_change(g_queue_head, tail, g_render_waiting, 200);
             continue;
         }
         const auto* header = reinterpret_cast<const QueuedHeader*>(g_queue + (tail & (kQueueBytes - 1)));
@@ -3950,6 +3960,7 @@ void flush_queue() {
     ++g_queue_waits.flushes;
     if (g_queue_tail.load(std::memory_order_acquire) != head) {
         ++g_queue_waits.waited_flushes;
+        if (g_render_waiting.load()) WakeByAddressSingle(&g_queue_head);  // draws queued below kWakeBytes
         const uint64_t start = ticks();
         for (;;) {
             const uint32_t tail = g_queue_tail.load(std::memory_order_acquire);
