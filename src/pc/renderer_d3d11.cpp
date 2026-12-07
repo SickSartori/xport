@@ -3764,9 +3764,13 @@ void (*g_publish_progress)(uint32_t) = nullptr;
 uint32_t g_progress = 0;
 bool g_has_progress = false;
 
-// Draws and clears queued while the render thread sleeps wake it only once this much waits (or at the next mark, call
-// or flush): a wake is a system call on the GPU thread, which is the one the frame waits for.
+// With a core of its own the render thread sleeps soon when it runs out of work, and draws and clears queued meanwhile
+// wake it only once this much waits (or at the next mark, call or flush): a wake is a system call on the GPU thread,
+// which is the one the frame waits for. Sharing a core with the GPU thread (two cores and four threads, say), it spins
+// as before: asleep it fell behind there, and more frames were late (MC3 in the city on four logical processors of an
+// i7-1360P, alternating both in one run).
 constexpr uint32_t kWakeBytes = 16u << 10;
+bool g_render_sleeps = false;
 
 void wait_for_change(std::atomic<uint32_t>& value, uint32_t seen, std::atomic<bool>& waiting, int spins = 4000) {
     for (int spin = 0; spin < spins; ++spin) {  // the other thread is often about to move it
@@ -3806,7 +3810,7 @@ void commit_queued(uint8_t* record, uint32_t bytes, Queued kind) {
     const uint32_t head = g_queue_head.load(std::memory_order_relaxed) + bytes;
     g_queue_head.store(head, std::memory_order_release);
     if (g_render_waiting.load() &&
-        (kind == Queued::kMark || kind == Queued::kCall ||
+        (!g_render_sleeps || kind == Queued::kMark || kind == Queued::kCall ||
          head - g_queue_tail.load(std::memory_order_relaxed) >= kWakeBytes)) {
         WakeByAddressSingle(&g_queue_head);
     }
@@ -3927,8 +3931,7 @@ void render_thread() {
         const uint32_t tail = g_queue_tail.load(std::memory_order_relaxed);
         if (g_queue_head.load(std::memory_order_acquire) == tail) {
             ProfileScope scope(ProfileTime::idle);
-            // Nothing to draw: a short spin (the GPU thread may be mid-frame), then asleep until woken.
-            wait_for_change(g_queue_head, tail, g_render_waiting, 200);
+            wait_for_change(g_queue_head, tail, g_render_waiting, g_render_sleeps ? 200 : 4000);
             continue;
         }
         const auto* header = reinterpret_cast<const QueuedHeader*>(g_queue + (tail & (kQueueBytes - 1)));
@@ -4000,6 +4003,7 @@ void start_render_thread() {
     if (split.render) {
         SetThreadAffinityMask(GetCurrentThread(), split.gpu);
         g_render_cores = split.render;
+        g_render_sleeps = true;
     }
     std::thread(render_thread).detach();
     while (!g_render_thread_id) Sleep(0);
