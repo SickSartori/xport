@@ -3820,8 +3820,9 @@ const bool g_check_constants = GetEnvironmentVariableA(XPORT_ENV("CHECK_CONSTANT
 
 template <typename Constants>
 bool queue_draw(Queued kind, const SurfaceState& surface, const DrawState& state, uint64_t key,
-                const Constants& constants, const void* vertex_data, uint32_t vertex_bytes,
+                const Constants& constants, const VertexPieces& vertices,
                 const std::vector<uint32_t>& indices, uint32_t transform_generation) {
+    const uint32_t vertex_bytes = vertices.total;
     const uint32_t vertex_room = (vertex_bytes + 3) & ~3u;
     const uint64_t bytes64 = (sizeof(QueuedHeader) + sizeof(QueuedDraw<Constants>) + uint64_t{vertex_room} +
                               indices.size() * 4 + 15) & ~uint64_t{15};
@@ -3856,7 +3857,12 @@ bool queue_draw(Queued kind, const SurfaceState& surface, const DrawState& state
     draw->vertex_bytes = vertex_bytes;
     draw->index_count = static_cast<uint32_t>(indices.size());
     uint8_t* data = reinterpret_cast<uint8_t*>(draw + 1);
-    if (vertex_bytes) std::memcpy(data, vertex_data, vertex_bytes);
+    uint32_t written = 0;
+    for (uint32_t i = 0; i < vertices.count; ++i) {
+        std::memcpy(data + written, vertices.bytes[i], vertices.sizes[i]);
+        written += vertices.sizes[i];
+    }
+    std::memset(data + written, 0, vertex_room - written);
     std::memcpy(data + vertex_room, indices.data(), indices.size() * 4);
     note_queued_draw(surface, state);
     commit_queued(record, bytes, kind);
@@ -4038,34 +4044,69 @@ void renderer_clear(const SurfaceState& surface, uint32_t flags, uint32_t color,
     commit_queued(record, kBytes, Queued::kClear);
 }
 
+namespace {
+VertexPieces one_piece(const void* vertex_data, uint32_t vertex_bytes) {
+    VertexPieces pieces;
+    pieces.bytes[0] = static_cast<const uint8_t*>(vertex_data), pieces.sizes[0] = vertex_bytes;
+    pieces.count = vertex_bytes ? 1 : 0, pieces.total = vertex_bytes;
+    return pieces;
+}
+// The pieces in one buffer, for a draw done here and not queued (no render thread, or a huge draw).
+const uint8_t* joined(const VertexPieces& vertices) {
+    if (vertices.count == 1 && vertices.sizes[0] == vertices.total) return vertices.bytes[0];
+    static std::vector<uint8_t> buffer;  // GPU thread only
+    buffer.assign(vertices.total, 0);
+    uint32_t written = 0;
+    for (uint32_t i = 0; i < vertices.count; ++i) {
+        std::memcpy(buffer.data() + written, vertices.bytes[i], vertices.sizes[i]);
+        written += vertices.sizes[i];
+    }
+    return buffer.data();
+}
+}  // namespace
+
 void renderer_draw_fixed_function(const SurfaceState& surface, const DrawState& state,
                                   const FixedFunctionConstants& constants, const void* vertex_data,
                                   uint32_t vertex_bytes, const std::vector<uint32_t>& indices,
                                   uint32_t transform_generation) {
+    renderer_draw_fixed_function(surface, state, constants, one_piece(vertex_data, vertex_bytes), indices,
+                                 transform_generation);
+}
+
+void renderer_draw_fixed_function(const SurfaceState& surface, const DrawState& state,
+                                  const FixedFunctionConstants& constants, const VertexPieces& vertices,
+                                  const std::vector<uint32_t>& indices, uint32_t transform_generation) {
     if (indices.empty()) return;
     const HandingTimer timer;
-    if (g_queue_on && queue_draw(Queued::kFixedFunction, surface, state, 0, constants, vertex_data, vertex_bytes, indices,
-                                 transform_generation)) {
+    if (g_queue_on &&
+        queue_draw(Queued::kFixedFunction, surface, state, 0, constants, vertices, indices, transform_generation)) {
         return;
     }
     flush_queue();
     if (g_render_thread_id) note_queued_draw(surface, state);
-    draw_fixed_function_now(surface, state, constants, vertex_data, vertex_bytes, indices.data(),
+    draw_fixed_function_now(surface, state, constants, joined(vertices), vertices.total, indices.data(),
                             static_cast<uint32_t>(indices.size()));
 }
 
 void renderer_draw_program(const SurfaceState& surface, const DrawState& state, uint64_t key,
                            const ProgramConstants& constants, const void* vertex_data, uint32_t vertex_bytes,
                            const std::vector<uint32_t>& indices, uint32_t transform_generation) {
+    renderer_draw_program(surface, state, key, constants, one_piece(vertex_data, vertex_bytes), indices,
+                          transform_generation);
+}
+
+void renderer_draw_program(const SurfaceState& surface, const DrawState& state, uint64_t key,
+                           const ProgramConstants& constants, const VertexPieces& vertices,
+                           const std::vector<uint32_t>& indices, uint32_t transform_generation) {
     if (indices.empty()) return;
     const HandingTimer timer;
-    if (g_queue_on && queue_draw(Queued::kProgram, surface, state, key, constants, vertex_data, vertex_bytes, indices,
-                                 transform_generation)) {
+    if (g_queue_on &&
+        queue_draw(Queued::kProgram, surface, state, key, constants, vertices, indices, transform_generation)) {
         return;
     }
     flush_queue();
     if (g_render_thread_id) note_queued_draw(surface, state);
-    draw_program_now(surface, state, key, constants, vertex_data, vertex_bytes, indices.data(),
+    draw_program_now(surface, state, key, constants, joined(vertices), vertices.total, indices.data(),
                      static_cast<uint32_t>(indices.size()));
 }
 

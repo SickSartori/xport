@@ -160,6 +160,16 @@ void renderer_draw_fixed_function(const SurfaceState& surface, const DrawState& 
                                   const FixedFunctionConstants& constants, const void* vertex_data,
                                   uint32_t vertex_bytes, const std::vector<uint32_t>& indices,
                                   uint32_t transform_generation = 0);
+// The vertex bytes in pieces of guest memory, `total` long (4-byte multiple; zeros after the pieces): queued without
+// first being gathered into one buffer.
+struct VertexPieces {
+    const uint8_t* bytes[16];
+    uint32_t sizes[16];
+    uint32_t count = 0, total = 0;
+};
+void renderer_draw_fixed_function(const SurfaceState& surface, const DrawState& state,
+                                  const FixedFunctionConstants& constants, const VertexPieces& vertices,
+                                  const std::vector<uint32_t>& indices, uint32_t transform_generation = 0);
 // A vertex program on the GPU: its constant memory, and the attributes as for the fixed function.
 struct alignas(16) ProgramConstants {
     float constants[192][4];
@@ -175,6 +185,9 @@ bool renderer_prepare_program(uint64_t key, const std::function<std::string()>& 
 // A draw whose vertices go through the prepared vertex program `key`; the rest as renderer_draw_fixed_function.
 void renderer_draw_program(const SurfaceState& surface, const DrawState& state, uint64_t key,
                            const ProgramConstants& constants, const void* vertex_data, uint32_t vertex_bytes,
+                           const std::vector<uint32_t>& indices, uint32_t transform_generation = 0);
+void renderer_draw_program(const SurfaceState& surface, const DrawState& state, uint64_t key,
+                           const ProgramConstants& constants, const VertexPieces& vertices,
                            const std::vector<uint32_t>& indices, uint32_t transform_generation = 0);
 // A rectangle copy between two surfaces (NV09F image blit, SRCCOPY). Addresses are physical.
 struct BlitRequest {
