@@ -1,8 +1,9 @@
 // Xbox kernel crypto (Xc*): SHA-1, HMAC-SHA1 and RC4. XAPI signs saves with HMAC (XCalculateSignature) and the
 // network libraries hash their keys at startup.
 //
-// DES/3DES only protect System Link and Xbox Live traffic, which the port does not carry: the network stack still
-// derives its keys at startup, so the block cipher is a pass-through (logged once). Key parity is computed for real.
+// DES/3DES protect System Link and Xbox Live traffic: the block cipher is a pass-through (logged once), so two copies of
+// the port understand each other and an Xbox or xemu does not understand them. Key parity and the modular
+// exponentiation of the key exchange are computed for real.
 
 #include <algorithm>
 #include <cstdint>
@@ -10,6 +11,7 @@
 
 #include "pc/kernel_internal.h"
 #include "pc/log.h"
+#include "pc/modexp.h"
 
 namespace xport::pc {
 namespace {
@@ -192,6 +194,19 @@ void __stdcall XcBlockCryptCBC(uint32_t /*cipher*/, uint32_t length, uint8_t* ou
     std::memmove(output, input, length);
 }
 
+// XcModExp(result, base, exponent, modulus, n): result = base ^ exponent mod modulus, numbers of n 32-bit words (the
+// order of the arguments read in the USA XBE of Midnight Club 3, where XNet calls it with n = 24 at 0x3CEC45 to make
+// a key pair for a connection). The caller does not use what it returns.
+uint32_t __stdcall XcModExp(uint32_t* result, const uint32_t* base, const uint32_t* exponent, const uint32_t* modulus,
+                            uint32_t n) {
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        log_line("crypto: XcModExp, %u words", n);
+    }
+    return mod_exp(result, base, exponent, modulus, n) ? 1 : 0;
+}
+
 // Known-answer test: RFC 2202-style HMAC-SHA1 of the "quick brown fox" sentence with key "key".
 bool crypto_self_test() {
     constexpr char kKey[] = "key";
@@ -214,6 +229,7 @@ void register_crypto_functions() {
     register_kernel(340, &XcHMAC);
     register_kernel(338, &XcRC4Key);
     register_kernel(339, &XcRC4Crypt);
+    register_kernel(345, &XcModExp);
     register_kernel(346, &XcDESKeyParity);
     register_kernel(347, &XcKeyTable);
     register_kernel(348, &XcBlockCrypt);
