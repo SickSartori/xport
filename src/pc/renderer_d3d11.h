@@ -221,8 +221,9 @@ struct ShownPicture {
 };
 ShownPicture renderer_shown_picture();
 // Blurs the render target at `address` in place, colour and alpha, over about `radius` of the game's pixels each way.
-// On the render thread, before a draw's state is bound: from renderer_game_narrowing.
-void renderer_soften_target(uint32_t address, float radius);
+// On the render thread, before a draw's state is bound: from renderer_game_narrowing. `width` x `height`: the picture
+// the game reads in it (a linear texture's rectangle), when smaller than the target; 0 = all of it.
+void renderer_soften_target(uint32_t address, float radius, uint32_t width = 0, uint32_t height = 0);
 // Whether a frame at this address has been shown (the frame buffers).
 bool renderer_surface_shown(uint32_t address);
 // The surface a draw last read while drawing into it (MC3's motion blur buffer), 0 if none yet.

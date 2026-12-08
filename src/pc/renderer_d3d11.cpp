@@ -2472,18 +2472,22 @@ void make_glow(ID3D11ShaderResourceView* frame, uint32_t frame_width, uint32_t f
 // through a scratch target of its size and format). For a game's own buffer whose steps show at a high internal
 // resolution: Midnight Club 3 counts its headlights' light in shells, sharp-edged once enlarged (mc3port issue 31).
 // It binds its own state: call it before a draw's state is bound (renderer_game_narrowing is called there).
-void soften_target(Target& target, float radius) {
+// `width` x `height`: the picture in it, the rectangle the game reads (0: the whole target). Nothing beyond it is blurred
+// in, and what lies beyond is written with its edge, as the NV2A's clamp to that rectangle reads it.
+void soften_target(Target& target, float radius, uint32_t width, uint32_t height) {
     // Blurred at the game's own size and enlarged back, as the Xbox's small picture did: at the internal resolution
     // the same blur needed taps several texels apart, which left faint copies of every edge (a grain around figures).
     static Target scratch[2];
     D3D11_TEXTURE2D_DESC desc{}, have{};
     target.texture->GetDesc(&desc);
-    const UINT width = std::max<UINT>(1, std::lround(desc.Width / g_scale));
-    const UINT height = std::max<UINT>(1, std::lround(desc.Height / g_scale));
+    const uint32_t picture_width = width && width < target.width ? width : target.width;
+    const uint32_t picture_height = height && height < target.height ? height : target.height;
+    const UINT small_width = std::max<UINT>(1, std::lround(desc.Width / g_scale));
+    const UINT small_height = std::max<UINT>(1, std::lround(desc.Height / g_scale));
     if (scratch[0].texture) scratch[0].texture->GetDesc(&have);
-    if (!scratch[0].texture || have.Width != width || have.Height != height || have.Format != desc.Format) {
+    if (!scratch[0].texture || have.Width != small_width || have.Height != small_height || have.Format != desc.Format) {
         D3D11_TEXTURE2D_DESC reduced = desc;
-        reduced.Width = width, reduced.Height = height;
+        reduced.Width = small_width, reduced.Height = small_height;
         reduced.MipLevels = 1;
         reduced.MiscFlags = 0;
         reduced.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -2499,10 +2503,10 @@ void soften_target(Target& target, float radius) {
         }
     }
     PostConstants constants{};
-    constants.output_texel[0] = (scaled(target.width) - 1.0f) / desc.Width;  // the last texel of the picture, see the shader
-    constants.output_texel[1] = (scaled(target.height) - 1.0f) / desc.Height;
+    constants.output_texel[0] = (scaled(picture_width) - 1.0f) / desc.Width;  // the last texel of the picture, see the shader
+    constants.output_texel[1] = (scaled(picture_height) - 1.0f) / desc.Height;
     const float step = radius / 3.23f;  // in the game's pixels: the outer taps are 3.23 steps away
-    const D3D11_VIEWPORT small_area{0, 0, static_cast<float>(width), static_cast<float>(height), 0, 1};
+    const D3D11_VIEWPORT small_area{0, 0, static_cast<float>(small_width), static_cast<float>(small_height), 0, 1};
     const D3D11_VIEWPORT whole{0, 0, static_cast<float>(desc.Width), static_cast<float>(desc.Height), 0, 1};
     // Reduced, blurred across.
     ID3D11ShaderResourceView* source = target.srv.Get();
@@ -2511,7 +2515,7 @@ void soften_target(Target& target, float radius) {
     post_pass(scratch[0].rtv.Get(), small_area, g_soften_pixel_shader.Get(), &source, 1, constants);
     // Blurred down.
     source = scratch[0].srv.Get();
-    constants.source_texel[0] = 1.0f / width, constants.source_texel[1] = 1.0f / height;
+    constants.source_texel[0] = 1.0f / small_width, constants.source_texel[1] = 1.0f / small_height;
     constants.direction_x = 0, constants.direction_y = step;
     post_pass(scratch[1].rtv.Get(), small_area, g_soften_pixel_shader.Get(), &source, 1, constants);
     // Enlarged back, smoothly (no direction: the five taps are one).
@@ -4273,9 +4277,9 @@ void renderer_draw(const SurfaceState& surface, const DrawState& state, const st
     part(4);
 }
 
-void renderer_soften_target(uint32_t address, float radius) {
+void renderer_soften_target(uint32_t address, float radius, uint32_t width, uint32_t height) {
     const auto found = g_targets.find(address);
-    if (found != g_targets.end() && g_soften_pixel_shader && radius > 0) soften_target(found->second, radius);
+    if (found != g_targets.end() && g_soften_pixel_shader && radius > 0) soften_target(found->second, radius, width, height);
 }
 
 void renderer_dump_target(uint32_t address, const char* prefix) {
