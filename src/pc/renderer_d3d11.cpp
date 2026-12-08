@@ -774,11 +774,43 @@ uint64_t change_hash(const uint8_t* data, size_t size) {
     return (static_cast<uint64_t>(high) << 32 | low) ^ size;
 }
 
+// Under Wine its own d3dcompiler_47 (vkd3d-shader) compiles the port's vertex shaders wrong: black car paint, films and
+// menu text (mc3port issue 49). Microsoft's, shipped beside the exe under another name (Wine has no built-in DLL by
+// that name, so no DLL override is needed), compiles them there instead. On Windows: Windows' own, as before.
+pD3DCompile g_compile = D3DCompile;
+constexpr wchar_t kMicrosoftCompiler[] = L"d3dcompiler_47_microsoft.dll";
+
+void choose_compiler() {
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll || !GetProcAddress(ntdll, "wine_get_version")) return;
+    const std::filesystem::path dll = program_directory() / kMicrosoftCompiler;
+    const HMODULE module = LoadLibraryExW(dll.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    const auto microsoft = module ? reinterpret_cast<pD3DCompile>(GetProcAddress(module, "D3DCompile")) : nullptr;
+    if (microsoft) g_compile = microsoft;
+    log_line(microsoft ? "renderer: under Wine, shaders are compiled with Microsoft's d3dcompiler_47 beside the exe"
+                       : "renderer: under Wine without d3dcompiler_47_microsoft.dll beside the exe: Wine's own compiler "
+                         "makes the shaders, and car paint, films and menu text may come out black (mc3port issue 49)");
+    // The shaders cached by the other compiler go: those Wine's made stay wrong. The folder keeps which one made them.
+    const char* used = microsoft ? "microsoft" : "wine";
+    const std::filesystem::path folder = data_directory() / "shader_cache", mark = folder / "compiler.txt";
+    std::string before;
+    std::getline(std::ifstream(mark), before);
+    if (before == used) return;
+    std::error_code error;
+    size_t removed = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(folder, error)) {
+        if (entry.path().extension() == ".cso" && std::filesystem::remove(entry.path(), error)) ++removed;
+    }
+    std::filesystem::create_directories(folder, error);
+    std::ofstream(mark) << used << '\n';
+    log_line("renderer: %zu cached shaders removed (made by %s, now %s)", removed, before.empty() ? "an unknown compiler" : before.c_str(), used);
+}
+
 ComPtr<ID3DBlob> compile(const char* source, size_t size, const char* profile, const char* name) {
     ComPtr<ID3DBlob> code, errors;
     ProfileScope scope(ProfileTime::shader_compile);
-    const HRESULT hr = D3DCompile(source, size, name, nullptr, nullptr, "main", profile, D3DCOMPILE_OPTIMIZATION_LEVEL1,
-                                  0, &code, &errors);
+    const HRESULT hr = g_compile(source, size, name, nullptr, nullptr, "main", profile, D3DCOMPILE_OPTIMIZATION_LEVEL1,
+                                 0, &code, &errors);
     if (FAILED(hr)) {
         log_line("renderer: %s failed to compile: %s", name,
                  errors ? static_cast<const char*>(errors->GetBufferPointer()) : "?");
@@ -2870,6 +2902,7 @@ void present_thread() {
 }  // namespace
 
 bool renderer_start(HWND window) {
+    choose_compiler();  // before any shader is compiled or its cache read
     // render_scale 0 (Automatic): as many lines as the window's monitor has, for a picture that is not resampled
     // up or down in height. The game draws 480; 2160 (4K) at most.
     const float requested = setting_at_start("render_scale");
