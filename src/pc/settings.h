@@ -9,6 +9,8 @@
 namespace xport::pc {
 
 void settings_load(const std::filesystem::path& file);
+// Whether settings_load found no file and wrote the defaults: a first start, for a launcher to fit them to the PC.
+bool settings_file_new();
 
 // The value of a key listed in settings.cpp (its default when the file and the environment do not set it).
 float setting(const char* key);
