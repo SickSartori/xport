@@ -4382,8 +4382,11 @@ float renderer_aspect() {
         float shape = 16.0f / 9.0f;
         MONITORINFO info{};
         info.cbSize = sizeof(info);
-        // shortcut: the primary screen's shape, read once; a game window on a wider second screen keeps it.
-        if (widescreen >= 2 && GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &info)) {
+        // The shape of the screen the game window is on (the primary one before there is a window), so a wider second
+        // screen counts. shortcut: read once at the first frame; moving the window to another screen later keeps it.
+        const HMONITOR screen = g_window_handle ? MonitorFromWindow(g_window_handle, MONITOR_DEFAULTTOPRIMARY)
+                                                : MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+        if (widescreen >= 2 && GetMonitorInfoW(screen, &info)) {
             const float width = static_cast<float>(info.rcMonitor.right - info.rcMonitor.left);
             const float height = static_cast<float>(info.rcMonitor.bottom - info.rcMonitor.top);
             if (height > 0) shape = std::clamp(width / height, shape, 4.0f);
