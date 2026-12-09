@@ -449,6 +449,35 @@ void start_thread_watchdog(uint32_t code_begin, uint32_t code_end) {
             }
         }
     }).detach();
+    // <GAME>_HITCH_MS=<ms> (diagnostic): no new frame for that long outside a pause logs where the game's threads are,
+    // to find what a hitch waits for. Each report suspends the threads for a moment, a hitch of its own: once a stall,
+    // and 40 at most.
+    wchar_t hitch[16] = {};
+    if (GetEnvironmentVariableW(XPORT_ENV_W("HITCH_MS"), hitch, 16) && _wtoi(hitch) > 0) {
+        const uint64_t limit = static_cast<uint64_t>(_wtoi(hitch));
+        std::thread([limit] {
+            uint32_t last_frames = 0, reports = 0;
+            uint64_t since = GetTickCount64();
+            bool reported = false;
+            while (reports < 40) {
+                Sleep(10);
+                const uint32_t frames = nv2a_frames_shown();
+                const uint64_t now = GetTickCount64();
+                if (frames != last_frames || game_paused() || !frames) {
+                    last_frames = frames;
+                    since = now;
+                    reported = false;
+                } else if (!reported && now - since >= limit) {
+                    reported = true;
+                    ++reports;
+                    char reason[64];
+                    std::snprintf(reason, sizeof(reason), "hitch: no new frame for %llu ms",
+                                  static_cast<unsigned long long>(now - since));
+                    log_game_threads(reason);
+                }
+            }
+        }).detach();
+    }
     wchar_t value[16] = {};
     if (!GetEnvironmentVariableW(XPORT_ENV_W("WATCHDOG"), value, 16)) return;
     const DWORD period = static_cast<DWORD>(_wtoi(value)) * 1000;
