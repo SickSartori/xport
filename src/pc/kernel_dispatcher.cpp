@@ -9,6 +9,7 @@
 #include <malloc.h>
 #include <mmsystem.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -36,7 +37,30 @@ constexpr uint32_t kKpcrDpcRoutineActive = 0x58;
 constexpr int64_t kFileTimeUnitsPerMillisecond = 10000;
 
 std::mutex g_mutex;
-std::condition_variable g_object_changed;
+// A thread waiting for objects, with a condition variable of its own: a signal wakes only the threads waiting for
+// that object. With one for all, each event or semaphore the game set (thousands a second while driving) woke every
+// waiting thread, which took the lock at the interrupt's priority, looked at its own objects and slept again: a
+// thread that only waited used a twentieth of the game's core.
+struct Waiter {
+    std::condition_variable changed;
+    const uint32_t* objects = nullptr;
+    uint32_t count = 0;
+};
+// Signals come from interrupt service routines too, which must not allocate: room for every game thread.
+std::vector<Waiter*> g_waiters = [] {
+    std::vector<Waiter*> waiters;
+    waiters.reserve(256);
+    return waiters;
+}();
+
+// g_mutex held: `object` became signaled.
+void wake_waiters_locked(uint32_t object) {
+    for (Waiter* waiter : g_waiters) {
+        if (std::find(waiter->objects, waiter->objects + waiter->count, object) != waiter->objects + waiter->count) {
+            waiter->changed.notify_one();
+        }
+    }
+}
 std::condition_variable g_timer_changed;
 std::condition_variable g_dpc_queued;
 
@@ -211,7 +235,7 @@ void timer_thread() {
             const int64_t now = current_file_time();
             queue_dpc_locked(timer->dpc, static_cast<uint32_t>(now), static_cast<uint32_t>(now >> 32));
         }
-        g_object_changed.notify_all();
+        wake_waiters_locked(timer_address);
     }
 }
 
@@ -343,7 +367,7 @@ NTSTATUS __stdcall NtReleaseSemaphore(uint32_t handle, int32_t release_count, in
         return kStatusSemaphoreLimitExceeded;
     }
     semaphore->header.signal_state += release_count;
-    g_object_changed.notify_all();
+    wake_waiters_locked(object);
     return kStatusSuccess;
 }
 
@@ -363,7 +387,7 @@ NTSTATUS __stdcall NtReleaseMutant(uint32_t handle, int32_t* previous_count) {
     if (mutant->owner_thread != kthread_address(current_xbox_thread())) return kStatusMutantNotOwned;
     if (++mutant->header.signal_state > 0) {
         mutant->owner_thread = 0;
-        g_object_changed.notify_all();
+        wake_waiters_locked(object);
     }
     return kStatusSuccess;
 }
@@ -590,6 +614,16 @@ NTSTATUS wait_unpaused(uint32_t count, const uint32_t* objects, bool wait_all, c
 
     GameLock guard(g_mutex);
     std::unique_lock<std::mutex>& lock = guard.get();
+    // Listed while it waits (g_mutex is held from here to the return, but for the waits themselves).
+    thread_local Waiter waiter;
+    struct Listed {
+        explicit Listed(Waiter* w) : waiter(w) { g_waiters.push_back(w); }
+        ~Listed() { g_waiters.erase(std::find(g_waiters.begin(), g_waiters.end(), waiter)); }
+        Waiter* waiter;
+    };
+    waiter.objects = objects;
+    waiter.count = count;
+    const Listed listed(&waiter);
     bool timed_out = false;
     for (;;) {
         if (wait_all) {
@@ -613,12 +647,12 @@ NTSTATUS wait_unpaused(uint32_t count, const uint32_t* objects, bool wait_all, c
         if (infinite) {
             // A wait that lasts is logged once with what it waits for and the events set lately: hangs show up
             // as "waiting on X, but Y was set".
-            g_object_changed.wait_for(lock, std::chrono::seconds(5));
+            waiter.changed.wait_for(lock, std::chrono::seconds(5));
             if (!reported && Clock::now() - started > std::chrono::seconds(5)) {
                 reported = true;
                 log_long_wait(count, objects);
             }
-        } else if (g_object_changed.wait_until(lock, deadline) == std::cv_status::timeout) {
+        } else if (waiter.changed.wait_until(lock, deadline) == std::cv_status::timeout) {
             timed_out = true;
         }
     }
@@ -653,14 +687,14 @@ int32_t set_event(uint32_t event) {
     const int32_t previous = header->signal_state;
     header->signal_state = 1;
     g_recent_sets[g_set_count++ % 16] = {event, GetCurrentThreadId(), Clock::now()};
-    g_object_changed.notify_all();
+    wake_waiters_locked(event);
     return previous;
 }
 
 void signal_thread_object(uint32_t kthread) {
     GameLock lock(g_mutex);
     header_of(kthread)->signal_state = 1;
-    g_object_changed.notify_all();
+    wake_waiters_locked(kthread);
 }
 
 int64_t timeout_to_milliseconds(const int64_t* timeout) {
