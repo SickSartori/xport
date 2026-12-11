@@ -1,7 +1,15 @@
 #include "pc/mmio.h"
 
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <mutex>
+
 #include "core/byteorder.h"
 #include "pc/log.h"
+#include "pc/port.h"
+#include "pc/xbox_thread.h"
 
 namespace xport::pc {
 namespace {
@@ -243,6 +251,190 @@ bool emulate_mmio_access(CONTEXT* context, uint32_t address, const MmioDevice& d
     }
     context->Eip += prefix + length;
     return true;
+}
+
+// --- accesses without a fault ---
+//
+// A fault costs the game's core some 15 microseconds in the kernel, and a game's interrupt routine reads and writes the
+// same few registers thousands of times a second. An instruction of five bytes or more that faulted once is replaced
+// by a call: from then on it is replayed by the same emulator with no fault. Shorter ones go on faulting.
+
+namespace {
+
+constexpr uint32_t kInstructionBytes = 15;
+constexpr uint32_t kCallBytes = 5;
+
+struct Site {
+    std::atomic<uint32_t> return_address{0};  // the key, set last: the address after the call
+    uint8_t code[kInstructionBytes];          // the instruction the call replaced
+    MmioDevice device;
+    bool (*owns)(uint32_t address);
+};
+
+constexpr uint32_t kSiteSlots = 4096;  // a power of two; half are used at most
+Site g_sites[kSiteSlots];
+uint32_t g_site_count = 0;
+std::mutex g_sites_mutex;  // adding a site and changing the code
+
+Site* find_site(uint32_t return_address, bool or_free_slot = false) {
+    for (uint32_t i = (return_address * 2654435761u) >> 20;; i = (i + 1) & (kSiteSlots - 1)) {
+        const uint32_t key = g_sites[i].return_address.load(std::memory_order_acquire);
+        if (key == return_address) return &g_sites[i];
+        if (!key) return or_free_slot ? &g_sites[i] : nullptr;
+    }
+}
+
+// The address an instruction reaches, for the forms [disp32], [register] and [register+disp]; false for the others
+// (a SIB byte), which are left to fault.
+bool effective_address(const uint8_t* code, CONTEXT* context, uint32_t* address) {
+    while (*code == 0x66 || *code == 0x3E || *code == 0x2E) ++code;
+    if (*code >= 0xA0 && *code <= 0xA3) {
+        *address = load_le32(code + 1);
+        return true;
+    }
+    const uint8_t* modrm = code + (*code == 0x0F ? 2 : 1);
+    const uint8_t mod = modrm[0] >> 6;
+    const uint8_t rm = modrm[0] & 7;
+    if (mod == 3 || rm == 4) return false;
+    if (mod == 0 && rm == 5) {
+        *address = load_le32(modrm + 1);
+        return true;
+    }
+    *address = *register_slot(context, rm);
+    if (mod == 1) *address += static_cast<uint32_t>(static_cast<int8_t>(modrm[1]));
+    if (mod == 2) *address += load_le32(modrm + 1);
+    return true;
+}
+
+// The same instruction may reach ordinary memory (a pointer that is not always the device's).
+uint32_t memory_read(uint32_t address, uint32_t size) {
+    uint32_t value = 0;
+    std::memcpy(&value, reinterpret_cast<const void*>(static_cast<uintptr_t>(address)), size);
+    return value;
+}
+void memory_write(uint32_t address, uint32_t size, uint32_t value) {
+    std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(address)), &value, size);
+}
+const MmioDevice kMemory{memory_read, memory_write};
+
+// As pushed by mmio_call: pushad's registers, the flags, the call's return address.
+struct SavedRegisters {
+    uint32_t edi, esi, ebp, esp, ebx, edx, ecx, eax, eflags, return_address;
+};
+
+void __cdecl mmio_replay(SavedRegisters* saved) {
+    const Site* site = find_site(saved->return_address);
+    CONTEXT context;  // the emulator uses the integer registers, the flags and Eip
+    context.Edi = saved->edi;
+    context.Esi = saved->esi;
+    context.Ebp = saved->ebp;
+    context.Esp = saved->esp + 8;  // above the flags and the return address
+    context.Ebx = saved->ebx;
+    context.Edx = saved->edx;
+    context.Ecx = saved->ecx;
+    context.Eax = saved->eax;
+    context.EFlags = saved->eflags;
+    context.Eip = static_cast<DWORD>(reinterpret_cast<uintptr_t>(site->code));
+    uint32_t address = 0;
+    effective_address(site->code, &context, &address);
+    emulate_mmio_access(&context, address, site->owns(address) ? site->device : kMemory);
+    saved->edi = context.Edi;
+    saved->esi = context.Esi;
+    saved->ebp = context.Ebp;
+    saved->ebx = context.Ebx;
+    saved->edx = context.Edx;
+    saved->ecx = context.Ecx;
+    saved->eax = context.Eax;
+    saved->eflags = context.EFlags;
+}
+
+// What a patched instruction calls. Like a fault, it leaves every register, the flags and the floating-point state
+// as the instruction would.
+__declspec(naked) void mmio_call() {
+    __asm {
+        pushfd
+        pushad
+        cld
+        mov ebp, esp
+        sub esp, 512
+        and esp, 0xFFFFFFF0
+        fxsave [esp]
+        push ebp
+        call mmio_replay
+        add esp, 4
+        fxrstor [esp]
+        mov esp, ebp
+        popad
+        popfd
+        ret
+    }
+}
+
+uint32_t call_displacement(uint32_t eip) {
+    return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&mmio_call)) - (eip + kCallBytes);
+}
+
+// g_sites_mutex held: the site of the call at `eip`, if the instruction there was replaced.
+const Site* patched_site_locked(uint32_t eip) {
+    const auto* code = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(eip));
+    if (code[0] != 0xE8 || load_le32(code + 1) != call_displacement(eip)) return nullptr;
+    return find_site(eip + kCallBytes);
+}
+
+void patch_access(uint32_t eip, const uint8_t* original, uint32_t length, const MmioDevice& device,
+                  bool (*owns)(uint32_t address)) {
+    auto* code = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(eip));
+    // Game code only: the runtime's own code is not changed.
+    HMODULE runtime = nullptr, faulting = nullptr;
+    const DWORD by_address = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    GetModuleHandleExW(by_address, reinterpret_cast<LPCWSTR>(&mmio_call), &runtime);
+    GetModuleHandleExW(by_address, reinterpret_cast<LPCWSTR>(code), &faulting);
+    if (faulting == runtime) return;
+    std::lock_guard<std::mutex> lock(g_sites_mutex);
+    if (g_site_count == kSiteSlots / 2 || std::memcmp(code, original, length) != 0) return;  // full, or changed meanwhile
+    DWORD old_protection = 0;
+    if (!VirtualProtect(code, length, PAGE_EXECUTE_READWRITE, &old_protection)) return;
+    Site* site = find_site(eip + kCallBytes, true);
+    std::memcpy(site->code, original, kInstructionBytes);
+    site->device = device;
+    site->owns = owns;
+    if (!site->return_address.exchange(eip + kCallBytes, std::memory_order_release)) ++g_site_count;
+    uint8_t call[kInstructionBytes];
+    std::memset(call, 0x90, sizeof(call));
+    call[0] = 0xE8;
+    store_le32(call + 1, call_displacement(eip));
+    // No other game thread runs the instruction while it changes; one that stopped at it runs the call.
+    const std::function<void()> change = [&] { std::memcpy(code, call, length); };
+    with_other_game_threads_stopped(change);
+    FlushInstructionCache(GetCurrentProcess(), code, length);
+}
+
+}  // namespace
+
+bool emulate_mmio_access(CONTEXT* context, uint32_t address, const MmioDevice& device, bool (*owns)(uint32_t address)) {
+    static const bool keep_faults = std::getenv(XPORT_ENV("MMIO_FAULTS")) != nullptr;
+    const uint32_t eip = context->Eip;
+    // An instruction that may continue on the next page is emulated where it is and never replaced.
+    if (keep_faults || (eip & 0xFFF) > 0x1000 - kInstructionBytes) return emulate_mmio_access(context, address, device);
+    // From a copy: another thread that faulted at the same instruction may replace it meanwhile, or have done so.
+    uint8_t original[kInstructionBytes];
+    bool replaced;
+    {
+        std::lock_guard<std::mutex> lock(g_sites_mutex);
+        const Site* site = patched_site_locked(eip);
+        replaced = site != nullptr;
+        std::memcpy(original, site ? site->code : reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(eip)),
+                    kInstructionBytes);
+    }
+    uint32_t expected = 0;
+    const bool replaceable = !replaced && effective_address(original, context, &expected) && expected == address;
+    const DWORD copy = static_cast<DWORD>(reinterpret_cast<uintptr_t>(original));
+    context->Eip = copy;
+    const bool emulated = emulate_mmio_access(context, address, device);
+    const uint32_t length = context->Eip - copy;
+    context->Eip = eip + (emulated ? length : 0);
+    if (emulated && replaceable && length >= kCallBytes) patch_access(eip, original, length, device, owns);
+    return emulated;
 }
 
 }  // namespace xport::pc

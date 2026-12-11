@@ -376,6 +376,17 @@ std::string describe_frames(const CONTEXT& /*registers*/, const StackCopy& copy)
     return text;
 }
 
+void with_other_game_threads_stopped(const std::function<void()>& change) {
+    std::lock_guard<std::mutex> lock(g_threads_mutex);  // held throughout: no stopped thread holds it
+    for (XboxThreadContext* context : g_threads) {
+        if (context != current_xbox_thread()) SuspendThread(context->windows_thread);
+    }
+    change();
+    for (XboxThreadContext* context : g_threads) {
+        if (context != current_xbox_thread()) ResumeThread(context->windows_thread);
+    }
+}
+
 void log_game_threads(const char* reason) {
     std::vector<XboxThreadContext*> threads;
     {

@@ -91,6 +91,10 @@ void start_thread_watchdog(uint32_t code_begin, uint32_t code_end);
 // Logs every game thread once (what the watchdog prints), from any thread.
 void log_game_threads(const char* reason);
 
+// Runs `change` with every game thread but the caller's stopped, to change game code they may be running. `change`
+// must take no lock and not allocate: a stopped thread may hold the lock.
+void with_other_game_threads_stopped(const std::function<void()>& change);
+
 // The Xbox has one CPU and game code may rely on it: every thread that runs game code (attached above) is kept on
 // `mask`. The emulated hardware (GPU) is another processor and runs on the remaining cores, emulation_cores()
 // (0 when there are none or no restriction is set).
