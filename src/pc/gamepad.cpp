@@ -18,6 +18,7 @@ std::mutex g_mutex;
 bool g_ready = false;
 float g_rumble_scale = 1;  // gamepad_set_rumble_scale, under g_mutex
 SDL_Gamepad* g_slots[kSlots] = {};
+bool g_doubled_by_steam[kSlots] = {};  // gamepad_doubled_by_steam
 
 // Closes the pads that went away and gives free slots to the pads that appeared.
 void refresh_slots() {
@@ -43,7 +44,14 @@ void refresh_slots() {
         for (DWORD slot = 0; slot < kSlots; ++slot) {
             if (g_slots[slot]) continue;
             g_slots[slot] = SDL_OpenGamepad(ids[i]);
-            if (g_slots[slot]) log_line("input: controller %lu: %s", slot + 1, SDL_GetGamepadName(g_slots[slot]));
+            if (SDL_Gamepad* pad = g_slots[slot]) {
+                constexpr Uint16 kValve = 0x28DE;
+                const Uint16 vendor = SDL_GetGamepadVendor(pad);
+                const bool through_steam = SDL_GetGamepadSteamHandle(pad) != 0;
+                g_doubled_by_steam[slot] = vendor == kValve && !through_steam;
+                log_line("input: controller %lu: %s (%04X:%04X%s)", slot + 1, SDL_GetGamepadName(pad), vendor,
+                         SDL_GetGamepadProduct(pad), through_steam ? ", through Steam Input" : "");
+            }
             break;
         }
     }
@@ -120,6 +128,14 @@ DWORD WINAPI gamepad_set_state(DWORD slot, XINPUT_VIBRATION* vibration) noexcept
     const auto scaled = [](WORD speed) { return static_cast<Uint16>(static_cast<float>(speed) * g_rumble_scale + 0.5f); };
     SDL_RumbleGamepad(g_slots[slot], scaled(vibration->wLeftMotorSpeed), scaled(vibration->wRightMotorSpeed), 0xFFFF);
     return ERROR_SUCCESS;
+}
+
+bool gamepad_doubled_by_steam() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (DWORD slot = 0; slot < kSlots; ++slot) {
+        if (g_slots[slot] && g_doubled_by_steam[slot]) return true;
+    }
+    return false;
 }
 
 void gamepad_set_rumble_scale(float scale) {
