@@ -2345,6 +2345,49 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 )";
 ComPtr<ID3D11PixelShader> g_soften_pixel_shader;
 
+// One direction of a blur that stays on the surface it starts from (renderer_soften_light), a texel at a time. 1 - depth
+// is proportional to 1/z, which varies linearly across the screen on a plane: a texel counts when its depth is within
+// some 6% of the plane through the centre, or of the centre's own depth (across a kerb or the foot of a wall, where the
+// plane turns but the surface goes on). What lies beyond an outline is left out, and a post in between is stepped over.
+constexpr char kSoftenLightPixelShader[] = R"(
+cbuffer Post : register(b0) { float2 last; float2 texel; float reach; float3 unused1; float2 unused2; float2 direction; };
+Texture2D light : register(t0);
+Texture2D<float> depth : register(t1);
+SamplerState filtered : register(s0);
+float near_at(int2 at) { return max(1 - depth.Load(int3(clamp(at, 0, int2(last)), 0)), 1e-7); }
+float4 main(float4 position : SV_Position) : SV_Target {
+    const int2 p = min(int2(position.xy), int2(last)), step = int2(direction);  // past the picture: its edge
+    float4 sum = light.Load(int3(p, 0));
+    const int count = int(ceil(reach));
+    // Most of the picture has the same light all round, or none: nothing to blur. Looked at two texels at a time.
+    bool even = true;
+    [loop] for (int j = 1; j <= count && even; j += 2) {
+        const float2 ahead_at = clamp(p + direction * (j + 0.5), 0, last) + 0.5;
+        const float2 behind_at = clamp(p - direction * (j + 0.5), 0, last) + 0.5;
+        const float4 most = max(abs(light.SampleLevel(filtered, ahead_at * texel, 0) - sum),
+                                abs(light.SampleLevel(filtered, behind_at * texel, 0) - sum));
+        even = all(most < 0.2 / 255);
+    }
+    if (even) return sum;
+    const float centre = near_at(p);
+    const float ahead = near_at(p + step) - centre, behind = centre - near_at(p - step);
+    float slope = abs(ahead) < abs(behind) ? ahead : behind;  // at an outline, that of its own side
+    if (abs(slope) > 0.1 * centre) slope = 0;  // a jump on both sides (a gap between leaves) is no slope
+    float weights = 1;
+    [loop] for (int i = -count; i <= count; ++i) {
+        const int2 at = p + step * i;
+        if (i == 0 || any(at < 0) || any(at > int2(last))) continue;
+        const float away = near_at(at) - centre;
+        const float apart = min(abs(away - slope * i), abs(away)) / centre;
+        const float weight = saturate(2 - apart / 0.06) * exp(-2 * i * i / (reach * reach));
+        sum += light.Load(int3(at, 0)) * weight;
+        weights += weight;
+    }
+    return sum / weights;
+}
+)";
+ComPtr<ID3D11PixelShader> g_soften_light_pixel_shader;
+
 constexpr char kFinalPixelShader[] = R"(
 cbuffer Post : register(b0) { float2 source_texel; float2 output_texel; float sharpen, bloom, threshold, saturation;
                               float contrast, vignette; float2 direction; float grade, gamma, brightness, unused; };
@@ -2522,6 +2565,40 @@ void soften_target(Target& target, float radius, uint32_t width, uint32_t height
     source = scratch[1].srv.Get();
     constants.direction_y = 0;
     post_pass(target.rtv.Get(), whole, g_soften_pixel_shader.Get(), &source, 1, constants);
+}
+
+// Blurs a buffer of light at the internal resolution, all four channels, over `radius` of the game's pixels each way,
+// guided by the depth the light was tested against: the steps of a light counted in shells go, the outlines of what it
+// falls on stay (mc3port issue 31). `width` x `height` as in soften_target, which it follows in the rest too.
+void soften_light(Target& target, const DepthTarget& depth, float radius, uint32_t width, uint32_t height) {
+    static Target scratch;
+    D3D11_TEXTURE2D_DESC desc{}, have{};
+    target.texture->GetDesc(&desc);
+    if (scratch.texture) scratch.texture->GetDesc(&have);
+    if (!scratch.texture || have.Width != desc.Width || have.Height != desc.Height || have.Format != desc.Format) {
+        scratch = {};
+        desc.MipLevels = 1;
+        desc.MiscFlags = 0;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (const HRESULT hr = g_device->CreateTexture2D(&desc, nullptr, &scratch.texture); FAILED(hr)) {
+            log_resource_failure("the scratch target of a light's blur", hr, desc);
+            return;
+        }
+        g_device->CreateRenderTargetView(scratch.texture.Get(), nullptr, &scratch.rtv);
+        g_device->CreateShaderResourceView(scratch.texture.Get(), nullptr, &scratch.srv);
+    }
+    PostConstants constants{};  // named otherwise in the shader
+    constants.source_texel[0] = scaled(width && width < target.width ? width : target.width) - 1.0f;
+    constants.source_texel[1] = scaled(height && height < target.height ? height : target.height) - 1.0f;
+    constants.output_texel[0] = 1.0f / desc.Width, constants.output_texel[1] = 1.0f / desc.Height;
+    constants.sharpen = std::max(1.0f, radius * g_scale);  // the reach, in texels
+    const D3D11_VIEWPORT whole{0, 0, static_cast<float>(desc.Width), static_cast<float>(desc.Height), 0, 1};
+    ID3D11ShaderResourceView* sources[2] = {target.srv.Get(), depth.srv.Get()};
+    constants.direction_x = 1;
+    post_pass(scratch.rtv.Get(), whole, g_soften_light_pixel_shader.Get(), sources, 2, constants);
+    sources[0] = scratch.srv.Get();
+    constants.direction_x = 0, constants.direction_y = 1;
+    post_pass(target.rtv.Get(), whole, g_soften_light_pixel_shader.Get(), sources, 2, constants);
 }
 
 PostConstants effect_settings() {
@@ -3135,6 +3212,7 @@ bool renderer_start(HWND window) {
     pixel(kBrightPixelShader, sizeof(kBrightPixelShader) - 1, "bloom bright pixel", g_bright_pixel_shader);
     pixel(kBlurPixelShader, sizeof(kBlurPixelShader) - 1, "bloom blur pixel", g_blur_pixel_shader);
     pixel(kSoftenPixelShader, sizeof(kSoftenPixelShader) - 1, "soften pixel", g_soften_pixel_shader);
+    pixel(kSoftenLightPixelShader, sizeof(kSoftenLightPixelShader) - 1, "soften light pixel", g_soften_light_pixel_shader);
     pixel(kFinalPixelShader, sizeof(kFinalPixelShader) - 1, "final pixel", g_final_pixel_shader);
     pixel(kOcclusionPixelShader, sizeof(kOcclusionPixelShader) - 1, "occlusion pixel", g_occlusion_pixel_shader);
     pixel(kOcclusionBlurPixelShader, sizeof(kOcclusionBlurPixelShader) - 1, "occlusion blur pixel",
@@ -4280,6 +4358,17 @@ void renderer_draw(const SurfaceState& surface, const DrawState& state, const st
 void renderer_soften_target(uint32_t address, float radius, uint32_t width, uint32_t height) {
     const auto found = g_targets.find(address);
     if (found != g_targets.end() && g_soften_pixel_shader && radius > 0) soften_target(found->second, radius, width, height);
+}
+
+bool renderer_soften_light(uint32_t address, uint32_t depth_address, float radius, uint32_t width, uint32_t height) {
+    const auto found = g_targets.find(address);
+    if (found == g_targets.end() || !g_soften_light_pixel_shader) return false;
+    // Only a depth buffer already in use: get_depth_target would make an empty one.
+    const auto depth = g_depth_targets.find((static_cast<uint64_t>(found->second.width) << 48) |
+                                            (static_cast<uint64_t>(found->second.height) << 32) | depth_address);
+    if (depth == g_depth_targets.end() || !depth->second.srv) return false;
+    soften_light(found->second, depth->second, radius, width, height);
+    return true;
 }
 
 void renderer_dump_target(uint32_t address, const char* prefix) {

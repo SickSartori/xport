@@ -224,6 +224,9 @@ ShownPicture renderer_shown_picture();
 // On the render thread, before a draw's state is bound: from renderer_game_narrowing. `width` x `height`: the picture
 // the game reads in it (a linear texture's rectangle), when smaller than the target; 0 = all of it.
 void renderer_soften_target(uint32_t address, float radius, uint32_t width = 0, uint32_t height = 0);
+// The same for a buffer of light, guided by the depth buffer at `depth_address` it was tested against, of the same size:
+// blurred along each surface, never across an outline. False, and nothing done, without that depth buffer.
+bool renderer_soften_light(uint32_t address, uint32_t depth_address, float radius, uint32_t width = 0, uint32_t height = 0);
 // Whether a frame at this address has been shown (the frame buffers).
 bool renderer_surface_shown(uint32_t address);
 // The surface a draw last read while drawing into it (MC3's motion blur buffer), 0 if none yet.
