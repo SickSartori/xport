@@ -161,13 +161,18 @@ void generate_stage(std::string& code, const CombinerProgram& p, int stage) {
     code += "    }\n";
 }
 
-std::string texture_fetch(uint32_t mode, int stage) {
+std::string texture_fetch(uint32_t mode, int stage, bool picture_edge) {
     switch (mode) {
         case kModeNone: return "float4(0, 0, 0, 0)";
         case kModeProject2d:
         case kModeProject3d:
             // saturate: float render targets (signed blending) may hold values outside 0..1, which a texture of
             // the real hardware could not.
+            if (picture_edge) {
+                return format("saturate(texture%d.Sample(sampler%d, min(input.t%d.xy / (input.t%d.w != 0 ? input.t%d.w : 1) * "
+                              "texture_scale[%d].xy, float2(texture_scale[%d].w, 1))))",
+                              stage, stage, stage, stage, stage, stage, stage);
+            }
             return format(
                 "saturate(texture%d.Sample(sampler%d, input.t%d.xy / (input.t%d.w != 0 ? input.t%d.w : 1) * "
                 "texture_scale[%d].xy))",
@@ -267,7 +272,8 @@ std::string generate_pixel_shader(const CombinerProgram& p) {
     code += "    float4 v0 = saturate(input.d0);\n";
     code += "    float4 v1 = saturate(input.d1);\n";
     for (int i = 0; i < 4; ++i) {
-        code += format("    float4 t%d = %s;\n", i, texture_fetch((p.stage_program >> (i * 5)) & 0x1F, i).c_str());
+        const bool edge = (p.stage_program & (kPictureEdge << i)) != 0;
+        code += format("    float4 t%d = %s;\n", i, texture_fetch((p.stage_program >> (i * 5)) & 0x1F, i, edge).c_str());
     }
     code += std::string("    float4 r0 = float4(0, 0, 0, ") + (((p.stage_program & 0x1F) != kModeNone) ? "t0.a" : "1") + ");\n";
     code += "    float4 r1 = float4(0, 0, 0, 0);\n";

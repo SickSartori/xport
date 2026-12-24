@@ -3368,6 +3368,18 @@ struct PreparedDraw {
     ID3D11PixelShader* shader = nullptr;
 };
 
+// The last coordinate across of the picture a stage reads in one of our render targets, 0 to read all of it: the pitch
+// can make the target wider than the picture (MC3's half-size copies: 384, 360 used), and the NV2A stops at the texture's
+// rectangle. Stopping at the target's edge blended what lies beyond into the last column: faint vertical lines where the
+// speed blur draws the picture shrunk (mc3port issue 32). The pitch widens only: the height needs nothing.
+float picture_edge(const TextureStage& stage) {
+    const uint32_t width = stage.descriptor.rect >> 16;
+    if (!stage.enabled || !width || !texture_is_linear(stage.descriptor)) return 0;
+    const auto found = g_targets.find(stage.descriptor.address);
+    if (found == g_targets.end() || width >= found->second.width) return 0;
+    return (scaled(width) - 0.5f) / scaled(found->second.width);
+}
+
 bool prepare_draw(const SurfaceState& surface, const DrawState& state, PreparedDraw& draw) {
     if (!g_device || !surface.width || !surface.height) return false;
     // Culling both faces draws nothing.
@@ -3380,7 +3392,11 @@ bool prepare_draw(const SurfaceState& surface, const DrawState& state, PreparedD
     if (state.blend_enable && (state.blend_equation == 0xF005 || state.blend_equation == 0xF006)) {
         make_float_target(*target, surface.color_address);
     }
-    ID3D11PixelShader* shader = pixel_shader(state.program);
+    CombinerProgram program = state.program;
+    for (int i = 0; i < 4; ++i) {
+        if (picture_edge(state.textures[i]) != 0) program.stage_program |= kPictureEdge << i;
+    }
+    ID3D11PixelShader* shader = pixel_shader(program);
     if (!shader) return false;
     if (g_zeta_addresses.count(surface.color_address)) g_colour_over_zeta.insert(surface.color_address);
     DepthTarget* depth = (surface.zeta_address && (state.depth_test || state.depth_write || state.stencil_test))
@@ -3548,6 +3564,7 @@ void bind_draw_state(const SurfaceState& surface, const DrawState& state, const 
         if (!rendered) continue;
         constants_data.texture_scale[i][0] = 1.0f / rendered->width;
         constants_data.texture_scale[i][1] = 1.0f / rendered->height;
+        constants_data.texture_scale[i][3] = picture_edge(state.textures[i]);
     }
     // z of texture_scale: the stage reads a depth buffer as colour (a dependent lookup after it fades over a longer
     // distance, see dependent_depth in nv2a_combiner.cpp).

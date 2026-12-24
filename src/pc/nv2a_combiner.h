@@ -17,7 +17,7 @@ struct CombinerProgram {
     uint32_t control;  // stage count, mux select, unique constants
     uint32_t final0;   // final combiner A, B, C, D
     uint32_t final1;   // final combiner E, F, G and flags
-    uint32_t stage_program;  // texture mode per stage, 5 bits each
+    uint32_t stage_program;  // texture mode per stage, 5 bits each; the renderer's own: kPictureEdge << stage
     uint32_t alpha_test;     // 0 = off, else 0x200 + function (NV097_SET_ALPHA_FUNC)
 
     bool operator==(const CombinerProgram& other) const;
@@ -31,8 +31,12 @@ struct CombinerConstants {
     float final_factor1[4];
     float fog_color[4];
     float alpha_reference[4];  // x = reference 0..1; y, z = how much the draw's colour, alpha fade (0 = none)
-    float texture_scale[4][4];  // xy multiply the coordinates: 1/size for rectangle (linear) textures, else 1
+    float texture_scale[4][4];  // xy multiply the coordinates: 1/size for rectangle (linear) textures, else 1; w: kPictureEdge
 };
+
+// In stage_program: the stage's coordinate across stops at texture_scale's w. A flag, so that every other shader keeps
+// its text, which names it in the cache.
+constexpr uint32_t kPictureEdge = 1u << 20;
 
 uint64_t combiner_hash(const CombinerProgram& program);
 std::string generate_pixel_shader(const CombinerProgram& program);
