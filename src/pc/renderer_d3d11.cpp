@@ -2349,8 +2349,9 @@ ComPtr<ID3D11PixelShader> g_soften_pixel_shader;
 // is proportional to 1/z, which varies linearly across the screen on a plane: a texel counts when its depth is within
 // some 6% of the plane through the centre, or of the centre's own depth (across a kerb or the foot of a wall, where the
 // plane turns but the surface goes on). What lies beyond an outline is left out, and a post in between is stepped over.
+// `every`: one texel in so many is read, or the work grew with the cube of the scale.
 constexpr char kSoftenLightPixelShader[] = R"(
-cbuffer Post : register(b0) { float2 last; float2 texel; float reach; float3 unused1; float2 unused2; float2 direction; };
+cbuffer Post : register(b0) { float2 last; float2 texel; float reach; float every; float2 unused1; float2 unused2; float2 direction; };
 Texture2D light : register(t0);
 Texture2D<float> depth : register(t1);
 SamplerState filtered : register(s0);
@@ -2358,10 +2359,10 @@ float near_at(int2 at) { return max(1 - depth.Load(int3(clamp(at, 0, int2(last))
 float4 main(float4 position : SV_Position) : SV_Target {
     const int2 p = min(int2(position.xy), int2(last)), step = int2(direction);  // past the picture: its edge
     float4 sum = light.Load(int3(p, 0));
-    const int count = int(ceil(reach));
+    const int count = int(ceil(reach)), stride = int(every);
     // Most of the picture has the same light all round, or none: nothing to blur. Looked at two texels at a time.
     bool even = true;
-    [loop] for (int j = 1; j <= count && even; j += 2) {
+    [loop] for (int j = 1; j <= count && even; j += 2 * stride) {
         const float2 ahead_at = clamp(p + direction * (j + 0.5), 0, last) + 0.5;
         const float2 behind_at = clamp(p - direction * (j + 0.5), 0, last) + 0.5;
         const float4 most = max(abs(light.SampleLevel(filtered, ahead_at * texel, 0) - sum),
@@ -2374,7 +2375,7 @@ float4 main(float4 position : SV_Position) : SV_Target {
     float slope = abs(ahead) < abs(behind) ? ahead : behind;  // at an outline, that of its own side
     if (abs(slope) > 0.1 * centre) slope = 0;  // a jump on both sides (a gap between leaves) is no slope
     float weights = 1;
-    [loop] for (int i = -count; i <= count; ++i) {
+    [loop] for (int i = -count / stride * stride; i <= count; i += stride) {
         const int2 at = p + step * i;
         if (i == 0 || any(at < 0) || any(at > int2(last))) continue;
         const float away = near_at(at) - centre;
@@ -2592,6 +2593,7 @@ void soften_light(Target& target, const DepthTarget& depth, float radius, uint32
     constants.source_texel[1] = scaled(height && height < target.height ? height : target.height) - 1.0f;
     constants.output_texel[0] = 1.0f / desc.Width, constants.output_texel[1] = 1.0f / desc.Height;
     constants.sharpen = std::max(1.0f, radius * g_scale);  // the reach, in texels
+    constants.bloom = std::max(1.0f, std::floor(g_scale / 1.5f));  // every: 1 up to 1080 lines, 2 at 1440, 4 at 2880
     const D3D11_VIEWPORT whole{0, 0, static_cast<float>(desc.Width), static_cast<float>(desc.Height), 0, 1};
     ID3D11ShaderResourceView* sources[2] = {target.srv.Get(), depth.srv.Get()};
     constants.direction_x = 1;
