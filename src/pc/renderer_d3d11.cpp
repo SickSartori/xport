@@ -3453,8 +3453,46 @@ ID3D11ShaderResourceView* target_copy(const Target& target) {
     return copy_view.Get();
 }
 
-// Render target, viewport, scissor, raster, blend, depth state, combiner constants, textures and samplers.
-void bind_draw_state(const SurfaceState& surface, const DrawState& state, const PreparedDraw& draw) {
+// Where the game's pixels fall on the target, narrowed as `hud` says.
+void bind_surface_scale(const SurfaceState& surface, const Target& target, const RendererNarrowing& hud) {
+    if (g_surface_scale_width == target.width && g_surface_scale_height == target.height &&
+        g_surface_scale_pixels_x == surface.pixels_x && g_surface_scale_pixels_y == surface.pixels_y &&
+        g_surface_scale_narrow == hud.factor && g_surface_scale_anchor == hud.anchor &&
+        g_surface_scale_narrow_y == hud.factor_y && g_surface_scale_anchor_y == hud.anchor_y) {
+        return;
+    }
+    const float scale[8] = {2.0f * surface.pixels_x / target.width, 2.0f * surface.pixels_y / target.height,
+                            hud.factor, hud.anchor, hud.factor_y, hud.anchor_y, 0, 0};
+    g_context->UpdateSubresource(g_surface_constants.Get(), 0, nullptr, scale, 0, 0);
+    g_surface_scale_width = target.width;
+    g_surface_scale_height = target.height;
+    g_surface_scale_pixels_x = surface.pixels_x;
+    g_surface_scale_pixels_y = surface.pixels_y;
+    g_surface_scale_narrow = hud.factor;
+    g_surface_scale_anchor = hud.anchor;
+    g_surface_scale_narrow_y = hud.factor_y;
+    g_surface_scale_anchor_y = hud.anchor_y;
+}
+
+// The copies of the draw just made (RendererNarrowing::copies): all stays bound but its place and its scissor.
+template <class Draw>
+void draw_copies(const SurfaceState& surface, const Target& target, const RendererNarrowing& hud, Draw draw) {
+    if (hud.factor == 1) return;
+    for (int i = 0; i < hud.copy_count; ++i) {
+        const RendererCopy& copy = hud.copies[i];
+        RendererNarrowing moved = hud;
+        moved.anchor += copy.across / (1 - hud.factor);
+        bind_surface_scale(surface, target, moved);
+        const auto pixel = [](float x) { return static_cast<LONG>(std::lround(std::max(0.0f, x) * g_scale)); };
+        g_bound.scissor = {pixel(copy.left), pixel(copy.top), pixel(copy.right), pixel(copy.bottom)};
+        g_context->RSSetScissorRects(1, &g_bound.scissor);
+        draw();
+    }
+}
+
+// Render target, viewport, scissor, raster, blend, depth state, combiner constants, textures and samplers. Gives how the
+// draw is narrowed.
+RendererNarrowing bind_draw_state(const SurfaceState& surface, const DrawState& state, const PreparedDraw& draw) {
     static const bool profile_bind = GetEnvironmentVariableA(XPORT_ENV("PROFILE_BIND"), nullptr, 0) != 0;
     uint64_t bind_mark = profile_bind ? ticks() : 0;
     const auto bind_part = [&](int index) {
@@ -3470,22 +3508,7 @@ void bind_draw_state(const SurfaceState& surface, const DrawState& state, const 
         if (stage.enabled && g_zeta_addresses.count(address) && !g_targets.count(address)) refresh_depth_colour(address);
     }
     const RendererNarrowing hud = renderer_game_narrowing(surface, state);
-    if (g_surface_scale_width != target->width || g_surface_scale_height != target->height ||
-        g_surface_scale_pixels_x != surface.pixels_x || g_surface_scale_pixels_y != surface.pixels_y ||
-        g_surface_scale_narrow != hud.factor || g_surface_scale_anchor != hud.anchor ||
-        g_surface_scale_narrow_y != hud.factor_y || g_surface_scale_anchor_y != hud.anchor_y) {
-        const float scale[8] = {2.0f * surface.pixels_x / target->width, 2.0f * surface.pixels_y / target->height,
-                                hud.factor, hud.anchor, hud.factor_y, hud.anchor_y, 0, 0};
-        g_context->UpdateSubresource(g_surface_constants.Get(), 0, nullptr, scale, 0, 0);
-        g_surface_scale_width = target->width;
-        g_surface_scale_height = target->height;
-        g_surface_scale_pixels_x = surface.pixels_x;
-        g_surface_scale_pixels_y = surface.pixels_y;
-        g_surface_scale_narrow = hud.factor;
-        g_surface_scale_anchor = hud.anchor;
-        g_surface_scale_narrow_y = hud.factor_y;
-        g_surface_scale_anchor_y = hud.anchor_y;
-    }
+    bind_surface_scale(surface, *target, hud);
     BoundState& bound = g_bound;
     if (!bound.valid) {
         bound = BoundState{};
@@ -3620,6 +3643,7 @@ void bind_draw_state(const SurfaceState& surface, const DrawState& state, const 
     }
     bound.valid = true;
     bind_part(5);
+    return hud;
 }
 
 // Appends `bytes` to a dynamic ring buffer: written without waiting (NO_OVERWRITE), renamed (DISCARD) only when
@@ -3788,7 +3812,7 @@ void draw_vertex_data(const SurfaceState& surface, const DrawState& state, ID3D1
     upload_part(3);
     const uint64_t uploaded_at = ticks();
     g_stats.part_ticks[1] += uploaded_at - mark;
-    bind_draw_state(surface, state, draw);
+    const RendererNarrowing hud = bind_draw_state(surface, state, draw);
     mark = ticks();
     g_stats.part_ticks[3] += mark - uploaded_at;
     // Six calls that say the same from one draw to the next: only what differs is set, as bind_draw_state does.
@@ -3817,7 +3841,9 @@ void draw_vertex_data(const SurfaceState& surface, const DrawState& state, ID3D1
         g_context->VSSetShader(shader, nullptr, 0);
         bound.vertex_shader = shader;
     }
-    g_context->DrawIndexed(index_count, index_offset / 4, 0);
+    const auto draw_it = [&] { g_context->DrawIndexed(index_count, index_offset / 4, 0); };
+    draw_it();
+    if (hud.copy_count) draw_copies(surface, *draw.target, hud, draw_it);
     const uint64_t end = ticks();
     g_stats.part_ticks[4] += end - mark;
     g_stats.draw_ticks += end - draw_start;
@@ -4360,7 +4386,7 @@ void renderer_draw(const SurfaceState& surface, const DrawState& state, const st
     g_context->Unmap(g_vertex_buffer.Get(), 0);
     g_vertex_used += bytes;
     part(1);
-    bind_draw_state(surface, state, draw);
+    const RendererNarrowing hud = bind_draw_state(surface, state, draw);
     g_bound.vertex_data = false;  // this draw's own vertex buffer, layout and shader, below
     part(3);
 
@@ -4370,7 +4396,9 @@ void renderer_draw(const SurfaceState& surface, const DrawState& state, const st
     g_context->IASetInputLayout(g_input_layout.Get());
     g_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     g_context->VSSetShader(g_vertex_shader.Get(), nullptr, 0);
-    g_context->Draw(static_cast<UINT>(triangles.size()), first_vertex);
+    const auto draw_it = [&] { g_context->Draw(static_cast<UINT>(triangles.size()), first_vertex); };
+    draw_it();
+    if (hud.copy_count) draw_copies(surface, *draw.target, hud, draw_it);
     part(4);
 }
 

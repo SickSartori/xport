@@ -236,10 +236,16 @@ uint64_t renderer_texture_hash(const uint8_t* data, size_t size);
 
 // --- The game's part of the renderer: each game's renderer_game.cpp defines these, empty where it adds nothing. ---
 
+// A narrowed draw once more, moved across by so many pixels of the game's as shown, inside a rectangle as shown.
+struct RendererCopy {
+    float across = 0, left = 0, top = 0, right = 0, bottom = 0;
+};
 // A flat draw (or a clear) narrowed across towards a column, before the coordinates become pixels.
 struct RendererNarrowing {
     float factor = 1, anchor = 0;
     float factor_y = 1, anchor_y = 0;  // the same down (Spider-Man 2's smaller minimap)
+    const RendererCopy* copies = nullptr;  // drawn right after it (MC3's loading screens); only with a factor other than 1
+    int copy_count = 0;
     float apply(float x) const { return anchor + (x - anchor) * factor; }
     float apply_y(float y) const { return anchor_y + (y - anchor_y) * factor_y; }
 };
