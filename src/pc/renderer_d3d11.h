@@ -36,6 +36,10 @@ struct SurfaceState {
     uint32_t pixels_x = 1, pixels_y = 1;
 };
 
+// Before anything of DXGI or Direct3D 11. Asked once and remembered: without Vulkan, DXVK (Proton) says no the first time and crashes
+// at the next, D3D11CreateDevice included.
+bool dxgi_starts();
+
 struct TextureStage {
     bool enabled;
     TextureDescriptor descriptor;

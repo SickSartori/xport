@@ -2984,6 +2984,14 @@ void present_thread() {
 
 }  // namespace
 
+bool dxgi_starts() {
+    static const bool starts = [] {
+        ComPtr<IDXGIFactory1> factory;
+        return SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
+    }();
+    return starts;
+}
+
 bool renderer_start(HWND window) {
     choose_compiler();  // before any shader is compiled or its cache read
     // render_scale 0 (Automatic): as many lines as the window's monitor has, for a picture that is not resampled
@@ -3004,11 +3012,12 @@ bool renderer_start(HWND window) {
     ComPtr<IDXGIFactory6> factory6;
     wchar_t preference[8] = {};
     GetEnvironmentVariableW(XPORT_ENV_W("GPU_PREFERENCE"), preference, 8);
-    if (preference[0] != L'0' && SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory6)))) {
+    if (dxgi_starts() && preference[0] != L'0' && SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory6)))) {
         factory6->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&preferred));
     }
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0};
-    if (FAILED(D3D11CreateDevice(preferred.Get(), preferred ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
+    if (!dxgi_starts() ||
+        FAILED(D3D11CreateDevice(preferred.Get(), preferred ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
                                  nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 1, D3D11_SDK_VERSION, &g_device,
                                  nullptr, &g_context))) {
         log_line("renderer: no Direct3D 11 device");
