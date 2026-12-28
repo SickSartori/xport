@@ -510,7 +510,6 @@ Enlarger g_enlarger;
 
 ComPtr<ID3D11Device> g_device;
 ComPtr<ID3D11DeviceContext> g_context;
-ComPtr<ID3D11DeviceContext1> g_context1;
 ComPtr<IDXGISwapChain1> g_swap_chain;
 UINT g_swap_flags = 0;  // DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING where DXGI offers it: Present never waits for the display
 uint32_t g_swap_width = 0, g_swap_height = 0;
@@ -3048,7 +3047,6 @@ bool renderer_start(HWND window) {
     g_scale = std::clamp(scale, 1.0f, 6.0f);
     log_line("renderer: internal resolution %.0f lines (%.3gx)%s", 480.0f * g_scale, g_scale,
              ratio > 0 ? ", the upscaling profile's" : requested <= 0 ? ", automatic" : "");
-    g_context.As(&g_context1);
 
     ComPtr<IDXGIDevice> dxgi_device;
     ComPtr<IDXGIAdapter> adapter;
@@ -3310,13 +3308,9 @@ void clear_now(const SurfaceState& surface, uint32_t flags, uint32_t color, uint
     // NV097_CLEAR_SURFACE: R 0x10, G 0x20, B 0x40, A 0x80 map onto D3D11's write-mask bits.
     const uint32_t channels = (flags >> 4) & 0xF;
     renderer_game_clear(surface, channels, x0, y0, x1, y1);
-    if (channels == 0xF) {
-        float rgba[4];
-        unpack_color(color, rgba);
-        const D3D11_RECT rect{scaled(x0), scaled(y0), scaled(x1 + 1), scaled(y1 + 1)};
-        g_context1->ClearView(target->rtv.Get(), rgba, &rect, 1);
-    } else if (channels && g_clear_pixel_shader) {
-        // Some channels only (the HUD clears alpha alone to reuse it as a mask).
+    if (channels && g_clear_pixel_shader) {
+        // Drawn, since it can be some channels only (the HUD clears alpha alone to reuse it as a mask) and is a rectangle:
+        // ClearView does nothing under Wine (a stub), where what was there before showed through the sky, the paint and the HUD.
         const ForgetBound forget;  // binds its own target, blend, scissor and shaders
         float rgba[4];
         unpack_color(color, rgba);
