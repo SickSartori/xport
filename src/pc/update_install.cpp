@@ -34,6 +34,9 @@ std::string https_get(const std::wstring& url, const wchar_t* agent, const wchar
     if (!WinHttpCrackUrl(url.c_str(), 0, 0, &parts) || parts.nScheme != INTERNET_SCHEME_HTTPS) return body;
     const std::wstring target = std::wstring(path) + query;
     HINTERNET session = WinHttpOpen(agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
+    // Five seconds to find the server and five to reach it: the launcher waits for the update check when the player starts
+    // the game, and a network that drops the packets held it for 21 seconds (8 with this).
+    if (session) WinHttpSetTimeouts(session, 5000, 5000, 30000, 30000);
     HINTERNET connection = session ? WinHttpConnect(session, host, parts.nPort, 0) : nullptr;
     HINTERNET request = connection ? WinHttpOpenRequest(connection, L"GET", target.c_str(), nullptr, nullptr, nullptr,
                                                         WINHTTP_FLAG_SECURE)
